@@ -2,7 +2,9 @@
 """Aggregate Claude Code token usage using only the Python standard library.
 
 The period includes today and the preceding days in KST. IDs are deduplicated
-within each main/subagent JSONL stream. Records without IDs are counted
+within each main/subagent JSONL stream, using the usage and timestamp of the
+record with the largest output_tokens (the last record breaks ties).
+Records without IDs are counted
 individually. Totals and ratios use an unweighted sum of the four token fields.
 Message content is never included in the returned report or diagnostics.
 """
@@ -75,9 +77,11 @@ def collect_report(root, days=21, now=None):
     skipped = 0
 
     for path, kind, session in iter_streams(root):
-        seen = set()
+        identifiers_to_group = {}
+        groups = {}
+        next_group = 0
         with path.open(encoding="utf-8") as source:
-            for line in source:
+            for line_number, line in enumerate(source):
                 try:
                     record = json.loads(line)
                     if not isinstance(record, dict) or record.get("type") != "assistant":
@@ -86,8 +90,6 @@ def collect_report(root, days=21, now=None):
                     if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
                         continue
                     date = parse_timestamp(record.get("timestamp")).date()
-                    if not first_day <= date <= today:
-                        continue
                     usage = {field: message["usage"].get(field, 0) for field in TOKEN_FIELDS}
                     if any(type(value) is not int or value < 0 for value in usage.values()):
                         raise ValueError("invalid usage")
@@ -96,21 +98,38 @@ def collect_report(root, days=21, now=None):
                                              ("request", record.get("requestId"))):
                         if isinstance(value, str) and value:
                             identifiers.append((namespace, value))
-                    duplicate = any(key in seen for key in identifiers)
-                    seen.update(identifiers)
-                    if duplicate:
-                        continue
                     model = message.get("model")
                     if not isinstance(model, str) or not model:
                         model = "unknown"
-                    day_bucket = daily.setdefault(date.isoformat(), empty_groups())
-                    model_bucket = models.setdefault(model, empty_groups())
-                    session_bucket = sessions.setdefault(session, empty_tokens())
-                    for bucket in (day_bucket[kind], model_bucket[kind], session_bucket, totals[kind]):
-                        add_tokens(bucket, usage)
+                    candidate = (date, model, usage, line_number)
+                    matching = {identifiers_to_group[key] for key in identifiers
+                                if key in identifiers_to_group}
+                    # A row can connect a message ID to a request ID previously
+                    # seen separately. Merge those groups before choosing usage.
+                    keys = set(identifiers)
+                    for group in matching:
+                        previous, previous_keys = groups.pop(group)
+                        keys.update(previous_keys)
+                        if (previous[2]["output_tokens"], previous[3]) > (candidate[2]["output_tokens"], candidate[3]):
+                            candidate = previous
+                    group = min(matching) if matching else next_group
+                    if not matching:
+                        next_group += 1
+                    groups[group] = (candidate, keys)
+                    for key in keys:
+                        identifiers_to_group[key] = group
                 except (ValueError, TypeError, OverflowError):
                     # JSON decoder exception text can contain original message text.
                     skipped += 1
+
+        for (date, model, usage, _), _keys in groups.values():
+            if not first_day <= date <= today:
+                continue
+            day_bucket = daily.setdefault(date.isoformat(), empty_groups())
+            model_bucket = models.setdefault(model, empty_groups())
+            session_bucket = sessions.setdefault(session, empty_tokens())
+            for bucket in (day_bucket[kind], model_bucket[kind], session_bucket, totals[kind]):
+                add_tokens(bucket, usage)
 
     main_total = sum(totals["main"].values())
     worker_total = sum(totals["subagent"].values())

@@ -51,6 +51,43 @@ class UsageReportTests(unittest.TestCase):
         report = self.collect()
         self.assertEqual(report["totals"]["main"], dict(zip(FIELDS, [20, 40, 60, 80])))
 
+    def test_progressive_output_uses_selected_rows_usage_and_date(self):
+        records = []
+        for output, timestamp in ((5, "2026-10-13T15:00:00Z"),
+                                  (40, "2026-10-14T14:59:59Z"),
+                                  (120, "2026-10-14T15:00:00Z")):
+            record = self.record(timestamp=timestamp, model="model-{}".format(output))
+            record["message"]["usage"] = dict(zip(FIELDS, [output, 2, 3, output]))
+            records.append(record)
+        self.write_records("project/session/subagents/agent.jsonl", records)
+        report = self.collect()
+        expected = dict(zip(FIELDS, [120, 2, 3, 120]))
+        self.assertEqual(report["totals"]["subagent"], expected)
+        self.assertEqual(list(report["daily"]), ["2026-10-15"])
+        self.assertEqual(report["daily"]["2026-10-15"]["subagent"], expected)
+        self.assertEqual(list(report["models"]), ["model-120"])
+        self.assertEqual(report["top_sessions"][0]["total_tokens"], 245)
+
+    def test_request_id_maximum_and_last_tie(self):
+        records = []
+        for output, timestamp in ((120, "2026-10-13T15:00:00Z"),
+                                  (120, "2026-10-14T15:00:00Z"),
+                                  (5, "2026-10-14T15:01:00Z")):
+            record = self.record(None, timestamp=timestamp, requestId="request")
+            record["message"]["usage"]["output_tokens"] = output
+            records.append(record)
+        self.write_records("project/session.jsonl", records)
+        report = self.collect()
+        self.assertEqual(report["totals"]["main"]["output_tokens"], 120)
+        self.assertEqual(list(report["daily"]), ["2026-10-15"])
+
+    def test_period_filter_applies_to_selected_row(self):
+        first = self.record(timestamp="2026-10-14T15:00:00Z")
+        last = self.record(timestamp="2026-10-15T15:00:00Z")
+        last["message"]["usage"]["output_tokens"] = 120
+        self.write_records("project/session.jsonl", [first, last])
+        self.assertEqual(self.collect()["totals"]["main"], dict.fromkeys(FIELDS, 0))
+
     def test_main_workers_models_sessions_and_ratio(self):
         self.write_records("project/session.jsonl", [self.record()])
         self.write_records("project/session/subagents/agent.jsonl", [self.record(model="worker-model"), self.record(model="worker-model")])
