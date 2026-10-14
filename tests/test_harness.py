@@ -344,6 +344,133 @@ class HarnessTests(unittest.TestCase):
         self.assertFalse((self.target / 'remove.txt').exists())
         self.assertEqual((self.target / 'doc.txt').stat().st_mode & 0o777, 0o755)
 
+    def nested_file_target(self, use_git):
+        target = self.base / ('git-nested' if use_git else 'plain-nested')
+        if use_git:
+            # Reuse fixture history without creating commits or checking out repo files.
+            result = subprocess.run(['git', 'clone', '--shared', '--no-checkout', '--',
+                                     str(ROOT), str(target)], env=self.env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            target.mkdir()
+        (target / 'doc.txt').write_text('original\n')
+        doc = dict(self.doc, target_dir=str(target),
+                   write_scope=['doc.txt', 'new-area//deep/./report.txt', 'empty/deep/unused.txt'])
+        return target, doc
+
+    def apply_nested_file(self, job, target):
+        result = self.cli('result', job)
+        self.assertEqual(result['state'], 'review_ready', result)
+        self.assertTrue(result['scope_check']['ok'], result)
+        bundle = json.loads(Path(result['artifact_paths']['bundle']).read_text())
+        entries = {entry['path']: entry for entry in bundle['entries']}
+        self.assertEqual(set(entries), {'doc.txt', 'new-area/deep/report.txt'})
+        self.assertIsNone(entries['new-area/deep/report.txt']['before'])
+        self.assertEqual(entries['new-area/deep/report.txt']['after']['kind'], 'file')
+        self.assertFalse((target / 'new-area').exists())
+        self.assertFalse((target / 'empty').exists())
+        fingerprint = self.review(job)
+        self.cli('apply', job, '--reviewed-hash', fingerprint)
+        self.assertEqual((target / 'new-area/deep/report.txt').read_text(), 'new file\n')
+        self.assertFalse((target / 'empty').exists())
+        self.cli('apply', job, '--reviewed-hash', fingerprint)
+
+    def test_missing_file_parents_start_and_apply_git_and_non_git(self):
+        for use_git in (False, True):
+            with self.subTest(git=use_git):
+                target, doc = self.nested_file_target(use_git)
+                job = self.start('nested', doc)
+                result = self.wait(job)
+                self.assertEqual(result['state'], 'review_ready', result)
+                record = json.loads(self.trace.read_text().splitlines()[-1])
+                # File permission remains exact; no parent write grant is added.
+                work = Path(record['cwd'])
+                fs_arg = next(x for x in record['args'] if x.startswith('permissions.harness.filesystem='))
+                self.assertIn(h.toml(str(work / 'new-area/deep/report.txt')) + '="write"', fs_arg)
+                for parent in ('new-area', 'new-area/deep'):
+                    self.assertNotIn(h.toml(str(work / parent)) + '=', fs_arg)
+                self.apply_nested_file(job, target)
+
+    def test_missing_file_parents_resume_legacy_job_and_apply_git_and_non_git(self):
+        for use_git in (False, True):
+            with self.subTest(git=use_git):
+                target, doc = self.nested_file_target(use_git)
+                job = self.start('nested_question', doc)
+                first = self.wait(job)
+                self.assertEqual(first['state'], 'awaiting_resume', first)
+                work = Path(self.db_job(job)['work_dir'])
+                # Reproduce an old awaiting_resume workspace with no prepared parents.
+                import shutil
+                for name in ('new-area', 'empty'):
+                    if (work / name).exists():
+                        shutil.rmtree(work / name)
+                checkpoint = self.db_job(job)['checkpoint_hash']
+                self.assertEqual(h.digest(h.canonical(h.snapshot(work))), checkpoint)
+                answer = self.base / 'answer.txt'
+                answer.write_text('계속 진행')
+                self.cli('resume', job, '--input', str(answer))
+                second = self.wait(job)
+                self.assertEqual(second['thread_id'], first['thread_id'])
+                self.apply_nested_file(job, target)
+
+    def test_empty_prepared_parents_not_applied(self):
+        self.doc['write_scope'] = ['empty/deep/unused.txt']
+        job = self.start('no_changes')
+        result = self.wait(job)
+        self.assertEqual(result['state'], 'review_ready', result)
+        bundle = json.loads(Path(result['artifact_paths']['bundle']).read_text())
+        self.assertEqual(bundle['entries'], [])
+        self.cli('apply', job, '--reviewed-hash', self.review(job))
+        self.assertFalse((self.target / 'empty').exists())
+
+    def test_write_parents_reject_escape_links_and_file_parent(self):
+        work = self.base / 'private-tree'
+        work.mkdir()
+        outside = self.base / 'outside-tree'
+        outside.mkdir()
+        (work / 'link').symlink_to(outside, target_is_directory=True)
+        (work / 'broken').symlink_to(outside / 'missing', target_is_directory=True)
+        (work / 'file').write_text('keep')
+        for rel in ('../outside-tree/new/file.txt', str(outside / 'new/file.txt'),
+                    'link/new/file.txt', 'broken/new/file.txt', 'file/new/file.txt'):
+            with self.subTest(path=rel), self.assertRaises(h.HarnessError) as error:
+                h.prepare_write_parents(work, {'write_scope': [rel]})
+            self.assertEqual(error.exception.code, 4)
+        linked_root = self.base / 'linked-tree'
+        linked_root.symlink_to(work, target_is_directory=True)
+        with self.assertRaises(h.HarnessError):
+            h.prepare_write_parents(linked_root, {'write_scope': ['new/file.txt']})
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((work / 'new').exists())
+        self.assertEqual((work / 'file').read_text(), 'keep')
+
+    def test_write_parents_normalized_idempotent_and_empty_directories_ignored(self):
+        work = self.base / 'private-tree'
+        work.mkdir()
+        ins = {'write_scope': ['new//deep/./file.txt', 'other/unused.txt', '.']}
+        for _ in range(2):
+            h.prepare_write_parents(work, ins)
+        self.assertTrue((work / 'new/deep').is_dir())
+        self.assertTrue((work / 'other').is_dir())
+        self.assertFalse((work / 'new/deep/file.txt').exists())
+        self.assertEqual(h.snapshot(work), {})
+
+    def test_write_parents_reject_parent_link_swap_during_creation(self):
+        work = self.base / 'private-tree'
+        work.mkdir()
+        outside = self.base / 'outside-tree'
+        outside.mkdir()
+        mkdir = os.mkdir
+        def swap_parent(path, *args, **kwargs):
+            if path == 'new':
+                (work / 'new').symlink_to(outside, target_is_directory=True)
+            return mkdir(path, *args, **kwargs)
+        with mock.patch.object(h.os, 'mkdir', side_effect=swap_parent):
+            with self.assertRaises(h.HarnessError):
+                h.prepare_write_parents(work, {'write_scope': ['new/deep/file.txt']})
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_original_conflict_preflight_no_partial_apply(self):
         job = self.start()
         self.wait(job)

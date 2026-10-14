@@ -541,7 +541,10 @@ def file_lock(path, blocking=True):
 
 
 def snapshot(root, scopes=None):
-    """No symlink following, no secret contents; nonregular entries remain visible violations."""
+    """Ignore empty directories; added-file parents travel with files during apply.
+
+    No symlink following or secret contents; nonregular entries remain visible violations.
+    """
     root = Path(root)
     result = {}
     if not root.exists():
@@ -653,6 +656,18 @@ def read_entry(root, rel):
             'content': base64.b64encode(content).decode()}
 
 
+def prepare_write_parents(work, ins):
+    """Create only file-scope parents inside the private workspace, never follow links."""
+    for raw in ins['write_scope']:
+        rel = relative_path(raw)
+        safe_path(work, rel)
+        try:
+            with secure_parent(work, rel, create=True):
+                pass
+        except OSError as e:
+            raise HarnessError('쓰기 범위 부모 디렉터리 준비 실패: ' + rel, 4) from e
+
+
 def prepare(store, job):
     ins = job['instruction']
     target = Path(ins['target_dir'])
@@ -688,6 +703,7 @@ def prepare(store, job):
         work.mkdir()
     for rel, entry in baseline.items():
         restore_entry(work, rel, entry)
+    prepare_write_parents(work, ins)
     if baseline != snapshot(target, scopes):
         raise HarnessError('준비 중 원본 변경', 4)
     (work / '.harness-tmp').mkdir()
@@ -1306,6 +1322,9 @@ def resume_job(store, job_id, input_path):
             content.decode('utf-8')
         except (OSError, UnicodeError) as e:
             raise HarnessError('답변 파일 오류: ' + str(e), 2, job_id)
+        # Legacy awaiting_resume workspaces can predate parent preparation. Empty
+        # directories do not affect the preserved checkpoint or change bundle.
+        prepare_write_parents(Path(job['work_dir']), job['instruction'])
         with store.transaction():
             job = store.get(job_id)
             run = store.add_run(job, input_path)

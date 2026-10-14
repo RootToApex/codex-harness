@@ -27,6 +27,9 @@ def main():
     mode = 'research' if 'permissions.harness.extends=":read-only"' in args else 'edit'
     if mode == 'edit' and scenario not in ('no_changes',):
         Path('doc.txt').write_text('resumed\n' if resumed else 'changed\n')
+    if scenario == 'nested' or (scenario == 'nested_question' and resumed):
+        # Deliberately do not mkdir: the dispatcher must prepare file-scope parents.
+        Path('new-area/deep/report.txt').write_text('new file\n')
     if scenario == 'binary':
         Path('data.bin').write_bytes(bytes(range(256)))
         Path('remove.txt').unlink()
@@ -55,7 +58,7 @@ def main():
         return 1
     report = {'status': 'done', 'summary': '가짜 일꾼 보고', 'findings': [], 'files_read': [],
               'files_changed': ['invented.txt'], 'checks': [], 'blockers': [],
-              'questions': ['진행할까요?'] if scenario == 'question' and not resumed else [],
+              'questions': ['진행할까요?'] if scenario in ('question', 'nested_question') and not resumed else [],
               'extension_request': None, 'sources': [], 'uncertainties': []}
     if scenario.startswith('partial'):
         report['status'] = 'partial'
