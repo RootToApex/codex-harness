@@ -1,0 +1,16 @@
+# 일꾼 전용 최소 설정. MCP 서버와 훅은 등록하지 않는다.
+forced_login_method = "chatgpt"
+approval_policy = "never"
+
+[features]
+apps = false
+plugins = false
+hooks = false
+multi_agent = false
+multi_agent_v2 = false
+browser_use = false
+browser_use_external = false
+browser_use_full_cdp_access = false
+in_app_browser = false
+computer_use = false
+shell_snapshot = false

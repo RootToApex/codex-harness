@@ -1,0 +1,52 @@
+{
+  "schema_version": "1",
+  "title": "README 조사",
+  "axis": "engineering",
+  "goal": "현재 문서의 사용 흐름을 확인한다",
+  "acceptance_criteria": [
+    "명령과 설명이 일치하고 미확인을 구분한다"
+  ],
+  "mode": "research",
+  "model": "gpt-6.1-sol",
+  "target_dir": "/absolute/path/to/project",
+  "read_scope": [
+    "README.md"
+  ],
+  "write_scope": [],
+  "related_decisions": [],
+  "inputs": [
+    "README.md"
+  ],
+  "prohibitions": [
+    "커밋·push·외부 쓰기 금지",
+    "비밀 읽기·범위 밖 변경·권한 우회 금지"
+  ],
+  "fixed_decisions": [
+    "기존 변경을 보존한다"
+  ],
+  "worker_discretion": [
+    "설명 순서를 정한다"
+  ],
+  "checks": [
+    {
+      "id": "readme-review",
+      "command": [
+        "python3",
+        "-c",
+        "from pathlib import Path; assert Path(\"README.md\").read_text().strip()"
+      ],
+      "cwd": ".",
+      "expected": "종료 코드 0 및 허브의 문서 내용 검토",
+      "required": true,
+      "actor": "hub"
+    }
+  ],
+  "report_requirements": [
+    "한국어로 근거와 미확인을 구분한다"
+  ],
+  "parent_job_id": null,
+  "empty_reasons": {
+    "related_decisions": "예시: 허브가 실제 검색어와 관련 결정이 없었던 검색 결과를 여기에 기입한다",
+    "write_scope": "조사는 대상 파일을 쓰지 않고 실행기가 지정한 보고 파일만 쓴다"
+  }
+}

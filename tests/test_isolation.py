@@ -1,0 +1,70 @@
+"""Static and argument-only checks. Never launch the real isolation script."""
+import ast
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import harness as h
+
+SCRIPT = ROOT / 'tests/isolation/run_isolation.py'
+spec = importlib.util.spec_from_file_location('isolation_arguments', SCRIPT)
+isolation = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(isolation)
+
+
+class IsolationArgumentTests(unittest.TestCase):
+    def test_script_syntax_python39(self):
+        source = SCRIPT.read_text()
+        ast.parse(source, filename=str(SCRIPT), feature_version=(3, 9))
+        compile(source, str(SCRIPT), 'exec')
+
+    def test_sandbox_args_reuse_worker_policy_for_both_modes(self):
+        with tempfile.TemporaryDirectory(prefix='harness-test-', dir=ROOT / 'tests') as tmp:
+            base = Path(tmp)
+            target, work, state = base / 'target', base / 'state/work/tree', base / 'state'
+            report = state / 'report.json'
+            env = {'HARNESS_WORKER_HOME': str(base / 'worker')}
+            with mock.patch.dict(os.environ, env), mock.patch('subprocess.run') as run:
+                for mode in ('edit', 'research'):
+                    with self.subTest(mode=mode):
+                        ins = {'mode': mode, 'target_dir': str(target), 'read_scope': ['allowed.txt'],
+                               'write_scope': ['allowed.txt'] if mode == 'edit' else []}
+                        worker = h.permission_args(ins, work, report, state, [])
+                        expected = []
+                        for i, arg in enumerate(worker):
+                            if arg == '-c':
+                                expected.extend(['-c', worker[i + 1]])
+                        args = isolation.sandbox_config_args(mode, target, work, report, state)
+                        self.assertEqual(args, expected)
+                        self.assertIn('permissions.harness.extends=' + json.dumps(
+                            ':workspace' if mode == 'edit' else ':read-only'), args)
+                        self.assertIn('permissions.harness.network.enabled=' + (
+                            'false' if mode == 'edit' else 'true'), args)
+                        self.assertNotIn('--disable', args)
+                        self.assertNotIn('--ignore-user-config', args)
+                run.assert_not_called()
+
+    def test_command_honors_codex_override_without_executing(self):
+        command = [sys.executable, str(ROOT / 'tests/fake_codex.py')]
+        config = ['-c', 'default_permissions="harness"']
+        probe = "head -c 1 '/path with spaces/auth.json'"
+        with mock.patch.dict(os.environ, {'HARNESS_CODEX_CMD': json.dumps(command)}), \
+             mock.patch('subprocess.run') as run:
+            args = isolation.sandbox_command(config, probe)
+        self.assertEqual(args[:len(command) + 1],
+                         [*(str(Path(part).resolve()) for part in command), 'sandbox'])
+        self.assertEqual(args[len(command) + 1:-4], config)
+        self.assertEqual(args[-4:-1], ['--', '/bin/zsh', '-c'])
+        self.assertIn(probe, args[-1])
+        self.assertIn('>/dev/null 2>&1', args[-1])
+        self.assertIn(isolation.ALLOWED, args[-1])
+        self.assertIn(isolation.DENIED, args[-1])
+        self.assertNotIn('exec', args)
+        run.assert_not_called()
