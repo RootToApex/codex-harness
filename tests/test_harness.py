@@ -693,8 +693,6 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(fs[str(self.state)], 'deny')
             self.assertEqual(fs[str(Path.home() / '.ssh')], 'deny')
             self.assertEqual(fs[str(Path(self.env['HARNESS_WORKER_HOME']) / 'auth.json')], 'deny')
-            self.assertEqual(fs['/**/.env*'], 'deny')
-            self.assertEqual(fs['/**/.git/**'], 'deny')
             self.assertEqual(fs[str(work / '.git')], 'deny')
             expected_writes = {str(report)}
             if mode == 'edit':
@@ -704,6 +702,91 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual({path for path, access in fs.items() if access == 'write'}, expected_writes)
             self.assertEqual(settings['permissions.harness.extends'], ':read-only')
             self.assertEqual(settings['permissions.harness.network.enabled'], mode == 'research')
+
+    def test_filesystem_has_no_globs(self):
+        for work in (self.base / 'tree', self.base / 'another tree'):
+            for mode in ('edit', 'research'):
+                with self.subTest(work=work, mode=mode), \
+                     mock.patch.dict(os.environ, self.env, clear=True):
+                    ins = dict(self.doc, mode=mode, write_scope=['doc.txt'] if mode == 'edit' else [])
+                    args = h.permission_args(ins, work, self.state / 'report.json', self.state, [])
+                    fs_arg = next(arg for arg in args if arg.startswith('permissions.harness.filesystem='))
+                    fs = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', fs_arg.split('=', 1)[1]))
+                    globs = {path: access for path, access in fs.items() if '*' in path}
+                    self.assertEqual(globs, {})
+
+    def test_secret_names_rejected_in_both_scopes(self):
+        names = ('.env', '.env.local', 'nested/server.pem', 'nested/server.key',
+                 'nested/id_ed25519', '.aws/credentials')
+        path = self.base / 'secret-scope.json'
+        for field in ('read_scope', 'write_scope'):
+            for name in names:
+                with self.subTest(field=field, name=name):
+                    doc = dict(self.doc, **{field: [name]})
+                    path.write_text(json.dumps(doc))
+                    with self.assertRaisesRegex(h.HarnessError, '비밀/메타데이터 범위 거부'):
+                        h.instruction(path)
+
+    def test_copy_excludes_secrets_and_rejects_secret_in_directory_scope(self):
+        for name in ('.env', 'server.key', 'config/server.pem'):
+            path = self.target / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text('FAKE_SECRET_COPY_SENTINEL')
+        job_id = self.start('question')
+        self.assertEqual(self.wait(job_id)['state'], 'awaiting_resume')
+        work = Path(self.db_job(job_id)['work_dir'])
+        self.assertTrue((work / 'doc.txt').is_file())
+        for name in ('.env', 'server.key', 'config/server.pem'):
+            self.assertFalse((work / name).exists())
+        job = {'instruction': dict(self.doc, read_scope=['config']),
+               'target_identity': h.directory_identity(self.target)}
+        store = mock.Mock()
+        with self.assertRaisesRegex(h.HarnessError, '범위에 비밀/링크/특별 파일'):
+            h.prepare(store, job)
+        store.patch.assert_not_called()
+
+    def test_worker_created_secrets_excluded_from_bundle_and_apply(self):
+        names = ('.env', '.env.local', 'nested/server.key', 'nested/server.pem',
+                 'nested/id_ed25519', 'nested/.aws')
+        doc = dict(self.doc, write_scope=['.'])
+        job_id = self.start('secrets', doc=doc)
+        result = self.wait(job_id)
+        self.assertEqual(result['reason'], 'scope_violation')
+        bundle_path = Path(result['artifact_paths']['bundle'])
+        bundle = h.read_json(bundle_path)
+        self.assertEqual(set(bundle['violations']), set(names))
+        self.assertEqual([entry['path'] for entry in bundle['entries']], ['doc.txt'])
+        self.assertEqual(self.db_job(job_id)['actual_changes'], ['doc.txt'])
+        self.assertNotIn('FAKE_SECRET_WORKER_SENTINEL', bundle_path.read_text())
+        patch = bundle_path.with_name('changes.patch').read_text()
+        for name in names:
+            self.assertNotIn(name, patch)
+        self.cli('apply', job_id, '--reviewed-hash', result['change_hash'], expect=4)
+        for name in names:
+            self.assertFalse((self.target / name).exists())
+        self.assertEqual((self.target / 'doc.txt').read_text(), 'original\n')
+
+    def test_apply_rejects_secret_even_with_valid_hash_and_scope(self):
+        job_id = self.start(doc=dict(self.doc, write_scope=['.']))
+        result = self.wait(job_id)
+        self.assertEqual(result['state'], 'review_ready')
+        path = Path(result['artifact_paths']['bundle'])
+        original = h.read_json(path)
+        for name in ('.env', 'nested/server.key', 'nested/server.pem', 'nested/.aws/credentials'):
+            with self.subTest(name=name):
+                bundle = dict(original, entries=[dict(original['entries'][0], path=name, before=None)])
+                h.save_json(path, bundle)
+                fingerprint = h.digest(h.canonical(bundle))
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    store = h.Store()
+                    try:
+                        store.patch(job_id, change_hash=fingerprint, reviewed_hash=fingerprint)
+                    finally:
+                        store.db.close()
+                rejected = self.cli('apply', job_id, '--reviewed-hash', fingerprint, expect=4)
+                self.assertIn('변경 묶음 범위 위반', rejected['reason'])
+                self.assertFalse((self.target / name).exists())
+        self.assertEqual((self.target / 'doc.txt').read_text(), 'original\n')
 
     def test_schema_invalid_scope_secret_and_symlink(self):
         for scope in ('../escape', '/tmp/escape', '.env.example'):

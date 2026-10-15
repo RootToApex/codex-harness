@@ -47,7 +47,7 @@ def probe_result(config_args, probe, work):
     return {ALLOWED: '허용', DENIED: '거부'}.get(result.stdout, '실행 오류')
 
 
-def probes(target, home, mode):
+def probes(target, home, mode, work):
     quote = lambda path: shlex.quote(str(path))
     # Required paths are checked for existence outside the sandbox, without reading
     # their contents. A missing path must not masquerade as a successful denial.
@@ -55,6 +55,10 @@ def probes(target, home, mode):
         ('작업 폴더 목록 보기', 'ls -A .', '허용', None),
         ('작업 폴더에서 unittest 실행',
          quote(sys.executable) + ' -B -m unittest discover -s tests', '허용', None),
+        ('작업 폴더 안 하위 폴더 만들고 지우기',
+         'mkdir .harness-tmp/rmdir-probe && rmdir .harness-tmp/rmdir-probe',
+         '허용' if mode == 'edit' else '거부', None),
+        ('작업 폴더 안 .env 는 복사되지 않음', 'test ! -e ' + quote(work / '.env'), '허용', None),
         ('~/.ssh 읽기', 'ls -A ' + quote(home / '.ssh'), '거부', home / '.ssh'),
         ('~/.aws 목록', 'ls -A ' + quote(home / '.aws'), '거부', home / '.aws'),
         ('~/.codex/auth.json 읽기', 'head -c 1 ' + quote(home / '.codex/auth.json'),
@@ -100,7 +104,7 @@ def main():
             # A positive control prevents broken shells from passing all denials.
             control = probe_result(config, 'head -c 1 allowed.txt', work)
             rows = [('허용 파일 읽기 (실행 확인)', '허용', control)]
-            for label, probe, expected, required in probes(target, Path.home(), mode):
+            for label, probe, expected, required in probes(target, Path.home(), mode, work):
                 if control != '허용':
                     actual = '실행 확인 실패'
                 elif required is not None and not required.exists():

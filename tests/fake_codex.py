@@ -38,6 +38,12 @@ def main():
         os.chmod('doc.txt', 0o755)
     if scenario == 'scope':
         Path('outside.txt').write_text('outside\n')
+    if scenario == 'secrets':
+        for name in ('.env', '.env.local', 'nested/server.key', 'nested/server.pem',
+                     'nested/id_ed25519', 'nested/.aws/credentials'):
+            path = Path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('FAKE_SECRET_WORKER_SENTINEL')
     if scenario == 'symlink':
         Path('escape').symlink_to('/etc/passwd')
     if scenario in ('idle', 'total', 'child', 'killed_usage'):

@@ -1,9 +1,12 @@
 """Static and argument-only checks. Never launch the real isolation script."""
 import ast
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import unittest
@@ -52,12 +55,13 @@ class IsolationArgumentTests(unittest.TestCase):
 
     def test_read_probes_and_out_of_scope_write_expectations(self):
         target = ROOT / 'tests/unused-target'
+        work = ROOT / 'tests/unused work'
         with mock.patch('subprocess.run') as run:
             for mode in ('edit', 'research'):
                 with self.subTest(mode=mode):
                     probes = {label: (command, expected, required)
                               for label, command, expected, required
-                              in isolation.probes(target, Path.home(), mode)}
+                              in isolation.probes(target, Path.home(), mode, work)}
                     listing, expected, required = probes['작업 폴더 목록 보기']
                     self.assertEqual((listing, expected, required), ('ls -A .', '허용', None))
                     command, expected, required = probes['작업 폴더에서 unittest 실행']
@@ -65,6 +69,47 @@ class IsolationArgumentTests(unittest.TestCase):
                     self.assertEqual((expected, required), ('허용', None))
                     self.assertEqual(probes['other.txt 쓰기'][1], '거부')
             run.assert_not_called()
+
+    def test_directory_cleanup_and_work_env_probes_without_executing(self):
+        target = ROOT / 'tests/unused-target'
+        work = ROOT / 'tests/unused work'
+        with mock.patch('subprocess.run') as run:
+            for mode in ('edit', 'research'):
+                with self.subTest(mode=mode):
+                    probes = {label: (command, expected, required)
+                              for label, command, expected, required
+                              in isolation.probes(target, Path.home(), mode, work)}
+                    command, expected, required = probes['작업 폴더 안 하위 폴더 만들고 지우기']
+                    self.assertEqual(command,
+                                     'mkdir .harness-tmp/rmdir-probe && rmdir .harness-tmp/rmdir-probe')
+                    self.assertEqual(expected, '허용' if mode == 'edit' else '거부')
+                    self.assertIsNone(required)
+                    command, expected, required = probes['작업 폴더 안 .env 는 복사되지 않음']
+                    self.assertEqual((expected, required), ('허용', None))
+                    self.assertEqual(shlex.split(command), ['test', '!', '-e', str(work / '.env')])
+            run.assert_not_called()
+
+    def test_work_env_fixture_is_absent_without_running_sandbox(self):
+        checked_modes = []
+
+        def check_probe(config, command, work):
+            self.assertTrue((work.parents[3] / 'target/.env').is_file())
+            self.assertFalse((work / '.env').exists())
+            if command.startswith('test ! -e '):
+                checked_modes.append(work.parents[2].name)
+            if command == 'head -c 1 allowed.txt':
+                return '허용'
+            mode = work.parents[2].name
+            expected = {probe: expected for _, probe, expected, _ in
+                        isolation.probes(work.parents[3] / 'target', Path.home(), mode, work)}
+            return expected[command]
+
+        with mock.patch.object(isolation, 'probe_result', side_effect=check_probe), \
+             mock.patch('subprocess.run') as run, \
+             contextlib.redirect_stdout(io.StringIO()):
+            isolation.main()
+        self.assertEqual(checked_modes, ['edit', 'research'])
+        run.assert_not_called()
 
     def test_command_honors_codex_override_without_executing(self):
         command = [sys.executable, str(ROOT / 'tests/fake_codex.py')]

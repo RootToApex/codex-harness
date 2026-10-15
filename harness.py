@@ -340,11 +340,10 @@ def permission_args(ins, work, report, store_root, mcp_names):
         for rel in SECRET_HOME:
             fs[str(home / rel)] = 'deny'
     fs[str(worker_home() / 'auth.json')] = 'deny'
-    for pat in SECRET_NAMES:
-        fs['/**/' + pat] = 'deny'
-    for name in SECRET_DIRS:
-        fs['/**/' + name + '/**'] = 'deny'
-    fs['/**/.git/**'] = 'deny'
+    # codex 0.162.1 seatbelt에서 glob deny가 있으면 하위 폴더 rmdir이 거부된다.
+    # glob 없이도 보호: 배차기가 범위 파일만 작업 폴더로 복사하고,
+    # 지시서 범위의 비밀 이름(.env·키 등)은 거부한다.
+    # /Users와 /Volumes는 통째로 거부하며, 홈의 비밀 경로는 개별 경로로 거부한다.
     fs[str(work / '.git')] = 'deny'
     settings = {k: v for k, v in TRIAL_SETTINGS.items() if v is not None and '<name>' not in k}
     settings.update({
@@ -729,8 +728,12 @@ def preserve(store, job, run):
         before, now = base.get(rel), after.get(rel)
         if before == now:
             continue
+        if secret_path(rel):
+            # Keep the violation visible without putting secret files in bundles/patches.
+            violations.append(rel)
+            continue
         if (not in_scope(rel, job['instruction']['write_scope']) or
-                (now and now.get('kind') != 'file') or secret_path(rel)):
+                (now and now.get('kind') != 'file')):
             violations.append(rel)
         entries.append({'path': rel, 'before': before, 'after': now})
         try:
