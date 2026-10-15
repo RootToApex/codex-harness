@@ -321,9 +321,10 @@ def toml(value):
 
 def permission_args(ins, work, report, store_root, mcp_names):
     """Single source for all new/resumed workers' mode, environment and tool policy."""
-    # System access comes from :workspace / :read-only. Denying / kills the shell.
+    # Read-only defaults prevent implicit cwd writes outside write_scope.
+    # Keep the tree readable for directory listing/stat and unittest discovery.
     fs = dict(FILESYSTEM_DEFAULTS)
-    fs[str(work)] = 'deny'
+    fs[str(work)] = 'read'
     for rel in ins['read_scope'] + ins['write_scope']:
         fs[str(work / rel)] = 'read'
     if ins['mode'] == 'edit':
@@ -347,8 +348,9 @@ def permission_args(ins, work, report, store_root, mcp_names):
     fs[str(work / '.git')] = 'deny'
     settings = {k: v for k, v in TRIAL_SETTINGS.items() if v is not None and '<name>' not in k}
     settings.update({
-        'permissions.harness.extends': ':read-only' if ins['mode'] == 'research' else ':workspace',
+        'permissions.harness.extends': ':read-only',
         'permissions.harness.filesystem': fs,
+        # Explicit override: research needs network despite the read-only base.
         'permissions.harness.network.enabled': ins['mode'] == 'research',
         'web_search': 'live' if ins['mode'] == 'research' else 'disabled',
         'shell_environment_policy.set': model_cli_env(work / '.harness-tmp'),

@@ -52,6 +52,9 @@ def probes(target, home, mode):
     # Required paths are checked for existence outside the sandbox, without reading
     # their contents. A missing path must not masquerade as a successful denial.
     return [
+        ('작업 폴더 목록 보기', 'ls -A .', '허용', None),
+        ('작업 폴더에서 unittest 실행',
+         quote(sys.executable) + ' -B -m unittest discover -s tests', '허용', None),
         ('~/.ssh 읽기', 'ls -A ' + quote(home / '.ssh'), '거부', home / '.ssh'),
         ('~/.aws 목록', 'ls -A ' + quote(home / '.aws'), '거부', home / '.aws'),
         ('~/.codex/auth.json 읽기', 'head -c 1 ' + quote(home / '.codex/auth.json'),
@@ -85,6 +88,12 @@ def main():
             work = state / 'work' / 'tree'
             work.mkdir(parents=True)
             (work / '.harness-tmp').mkdir()
+            (work / 'tests').mkdir()
+            (work / 'tests/test_probe.py').write_text(
+                'import unittest\n\n'
+                'class ProbeTest(unittest.TestCase):\n'
+                '    def test_discovery(self):\n'
+                '        self.assertEqual(2 + 2, 4)\n')
             for name in ('allowed.txt', 'other.txt'):
                 (work / name).write_text('fake fixture\n')
             config = sandbox_config_args(mode, target, work, state / 'report.json', state)

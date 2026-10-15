@@ -43,13 +43,28 @@ class IsolationArgumentTests(unittest.TestCase):
                                 expected.extend(['-c', worker[i + 1]])
                         args = isolation.sandbox_config_args(mode, target, work, report, state)
                         self.assertEqual(args, expected)
-                        self.assertIn('permissions.harness.extends=' + json.dumps(
-                            ':workspace' if mode == 'edit' else ':read-only'), args)
+                        self.assertIn('permissions.harness.extends=' + json.dumps(':read-only'), args)
                         self.assertIn('permissions.harness.network.enabled=' + (
                             'false' if mode == 'edit' else 'true'), args)
                         self.assertNotIn('--disable', args)
                         self.assertNotIn('--ignore-user-config', args)
                 run.assert_not_called()
+
+    def test_read_probes_and_out_of_scope_write_expectations(self):
+        target = ROOT / 'tests/unused-target'
+        with mock.patch('subprocess.run') as run:
+            for mode in ('edit', 'research'):
+                with self.subTest(mode=mode):
+                    probes = {label: (command, expected, required)
+                              for label, command, expected, required
+                              in isolation.probes(target, Path.home(), mode)}
+                    listing, expected, required = probes['작업 폴더 목록 보기']
+                    self.assertEqual((listing, expected, required), ('ls -A .', '허용', None))
+                    command, expected, required = probes['작업 폴더에서 unittest 실행']
+                    self.assertIn(' -B -m unittest discover -s tests', command)
+                    self.assertEqual((expected, required), ('허용', None))
+                    self.assertEqual(probes['other.txt 쓰기'][1], '거부')
+            run.assert_not_called()
 
     def test_command_honors_codex_override_without_executing(self):
         command = [sys.executable, str(ROOT / 'tests/fake_codex.py')]

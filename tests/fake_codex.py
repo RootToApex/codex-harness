@@ -24,7 +24,8 @@ def main():
     if scenario != 'no_thread':
         emit({'type': 'thread.started', 'thread_id': thread})
     emit({'type': 'turn.started'})
-    mode = 'research' if 'permissions.harness.extends=":read-only"' in args else 'edit'
+    # Both modes share the read-only base; their explicit network policy differs.
+    mode = 'research' if 'permissions.harness.network.enabled=true' in args else 'edit'
     if mode == 'edit' and scenario not in ('no_changes',):
         Path('doc.txt').write_text('resumed\n' if resumed else 'changed\n')
     if scenario == 'nested' or (scenario == 'nested_question' and resumed):

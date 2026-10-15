@@ -685,7 +685,7 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(fs['/Volumes'], 'deny')
             for system in ('/usr', '/bin', '/sbin', '/System', '/etc', '/private/etc', '/dev/null'):
                 self.assertNotIn(system, fs)
-            self.assertEqual(fs[str(work)], 'deny')
+            self.assertEqual(fs[str(work)], 'read')
             self.assertEqual(fs[str(work / 'doc.txt')], 'write' if mode == 'edit' else 'read')
             self.assertEqual(fs[str(report)], 'write')
             self.assertEqual(fs[str(ROOT / 'schemas/report.schema.json')], 'read')
@@ -694,10 +694,15 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(fs[str(Path.home() / '.ssh')], 'deny')
             self.assertEqual(fs[str(Path(self.env['HARNESS_WORKER_HOME']) / 'auth.json')], 'deny')
             self.assertEqual(fs['/**/.env*'], 'deny')
+            self.assertEqual(fs['/**/.git/**'], 'deny')
+            self.assertEqual(fs[str(work / '.git')], 'deny')
+            expected_writes = {str(report)}
             if mode == 'edit':
+                expected_writes.update((str(work / 'doc.txt'), str(work / '.harness-tmp')))
                 self.assertEqual(fs[str(work / '.harness-tmp')], 'write')
                 self.assertEqual(settings['shell_environment_policy.set']['TMPDIR'], str(work / '.harness-tmp'))
-            self.assertEqual(settings['permissions.harness.extends'], ':workspace' if mode == 'edit' else ':read-only')
+            self.assertEqual({path for path, access in fs.items() if access == 'write'}, expected_writes)
+            self.assertEqual(settings['permissions.harness.extends'], ':read-only')
             self.assertEqual(settings['permissions.harness.network.enabled'], mode == 'research')
 
     def test_schema_invalid_scope_secret_and_symlink(self):
