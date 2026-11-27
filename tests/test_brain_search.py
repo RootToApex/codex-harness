@@ -1,19 +1,59 @@
 """Offline search relay, policy and instruction regressions; no real services."""
 import json
-from array import array
+import errno
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
-import time
-import types
+import threading
 import unittest
 from unittest import mock
 
 import harness as h
 
 ROOT = Path(__file__).resolve().parents[1]
+
+FAKE_BRAIN = '''\
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+args = sys.argv[1:]
+with Path('calls.jsonl').open('a', encoding='utf-8') as calls:
+    print(json.dumps(dict(args=args, cwd=os.getcwd(), env=dict(os.environ),
+                          no_bytecode=sys.dont_write_bytecode)), file=calls)
+query = args[-1]
+if query == 'slow':
+    time.sleep(10)
+if query == 'exit':
+    print('private stderr', file=sys.stderr)
+    sys.exit(7)
+if query == 'broken':
+    print('private non-JSON stdout')
+    sys.exit(0)
+if query == 'wrong shape':
+    print('{}')
+    sys.exit(0)
+if query == 'empty':
+    print('[]')
+    sys.exit(0)
+
+def row(path, text):
+    return dict(path=path, heading='결정', start=2, end=5, text=text, via='bm25')
+
+print(json.dumps([
+    row('/tmp/.claude/private.md', 'hidden body'),
+    row('~/.claude/another.md', 'hidden tilde'),
+    row('/tmp/.env', 'hidden name'),
+    row('relative.md', 'hidden relative'),
+    row('/tmp/../escape.md', 'hidden traversal'),
+    row('/tmp/decision.md', '검색 결과 ' + query),
+    row('rec:결정/DEC-1', '기록 결과'),
+    row('/tmp/after-limit.md', '결과 제한'),
+]))
+'''
 
 
 class BrainPolicyTests(unittest.TestCase):
@@ -58,64 +98,97 @@ class BrainPolicyTests(unittest.TestCase):
 
 
 class BrainRelayTests(unittest.TestCase):
-    def test_cache_reuse_and_index_vector_invalidation(self):
+    def fixture_index(self, tmp):
+        import brain_search as b
+        root = tmp / 'brain-root'
+        root.mkdir()
+        (root / 'brain.py').write_text(FAKE_BRAIN, encoding='utf-8')
+        return b.SearchIndex(root, lambda path: not h.secret_path(path))
+
+    def worker_search(self, tmp, *args):
+        return subprocess.run([str(tmp / 'brain-bin/brain'), *args], text=True,
+                              capture_output=True, timeout=15)
+
+    def test_search_command_filters_before_limit_and_keeps_records(self):
         import brain_search as b
         with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/private/tmp')) as directory:
-            root = Path(directory)
-            (root / 'data').mkdir()
-            chunks = root / 'data/chunks.jsonl'
-            chunks.write_text(json.dumps(dict(path='/tmp/doc.md', text='first')))
-            meta = root / 'data/vectors_meta.json'
-            meta.write_text(json.dumps(dict(model='bge-m3', dim=1, hashes=['a'], ids=['a'], file='vectors.f32.a')))
-            vector = root / 'data/vectors.f32.a'
-            vector.write_bytes(array('f', [1]).tobytes())
-            index = b.SearchIndex(root, lambda p: True)
-            index.embed = types.SimpleNamespace(query_vector=mock.Mock(return_value=[1]))
-            def search(*args, **kwargs):
-                index.embed.query_vector(args[0])
-                return []
-            index.search = types.SimpleNamespace(search=mock.Mock(side_effect=search))
-            with mock.patch.object(index, 'read_data', wraps=index.read_data) as read:
-                index(['search', 'private query'])
-                first = index.search.search.call_args.kwargs
-                read.reset_mock()
-                started = time.monotonic()
-                index(['search', 'private query'])
-                self.assertLess(time.monotonic() - started, 2)
-                read.assert_not_called()
-                second = index.search.search.call_args.kwargs
-                self.assertIs(first['chunks'], second['chunks'])
-                self.assertIs(first['store'], second['store'])
-                chunks.write_text(json.dumps(dict(path='/tmp/doc.md', text='updated content')))
-                vector.write_bytes(array('f', [2]).tobytes())
-                # Explicit nanosecond changes also cover equal-size vector writes.
-                for path in (chunks, vector):
-                    stamp = path.stat().st_mtime_ns + 1000000
-                    os.utime(path, ns=(stamp, stamp))
-                index(['search', 'private query'])
-                updated = index.search.search.call_args.kwargs
-                self.assertEqual(updated['chunks'][0]['text'], 'updated content')
-                self.assertEqual(list(updated['store']['vecs']), [2])
-                meta.write_text(json.dumps(dict(model='bge-m3', dim=1, hashes=['a'], ids=['a'], file='vectors.f32.b')))
-                (root / 'data/vectors.f32.b').write_bytes(array('f', [3]).tobytes())
-                index(['search', 'private query'])
-                self.assertEqual(list(index.search.search.call_args.kwargs['store']['vecs']), [3])
-                vector = root / 'data/vectors.f32.b'
-                vector.unlink()
-                index(['search', 'private query'])
-                self.assertIsNone(index.search.search.call_args.kwargs['store'])
-                vector.write_bytes(array('f', [4]).tobytes())
-                index(['search', 'private query'])
-                self.assertEqual(list(index.search.search.call_args.kwargs['store']['vecs']), [4])
-            self.assertEqual(set(index.timings), {'index_load', 'embedding', 'search'})
-            self.assertTrue(all(value > 0 for value in index.timings.values()))
-            with b.SearchRelay(root, index):
-                result = subprocess.run([str(root / 'brain-bin/brain'), 'search', 'private query'],
-                                        text=True, capture_output=True, timeout=15)
-                self.assertEqual(result.returncode, 0, result.stderr)
-            log = json.loads((root / 'brain-bin/search.log').read_text())
-            self.assertTrue(all(log[key] > 0 for key in ('index_load', 'embedding', 'search')))
-            self.assertNotIn('private', json.dumps(log))
+            tmp = Path(directory)
+            index = self.fixture_index(tmp)
+            with mock.patch.dict(os.environ, {'TEST_BRAIN_DO_NOT_FORWARD': 'fixture'}), \
+                    mock.patch.object(b.subprocess, 'run', wraps=subprocess.run) as run:
+                with b.SearchRelay(tmp, index):
+                    result = self.worker_search(tmp, 'search', '질문', '-k', '2', '--axis', '기록', '--source', 'docs')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, '')
+            self.assertIn('/tmp/decision.md:2-5', result.stdout)
+            self.assertIn('rec:결정/DEC-1', result.stdout)
+            self.assertEqual(len(result.stdout.splitlines()), 3)
+            self.assertEqual(result.stdout.count('[via=bm25]'), 2)
+            for excluded in ('hidden', '.claude', '.env', 'relative.md', 'escape.md', 'after-limit.md'):
+                self.assertNotIn(excluded, result.stdout)
+            call = json.loads((index.root / 'calls.jsonl').read_text())
+            self.assertEqual(call['args'], ['search', '--json', '--no-related', '--source', 'docs',
+                                            '--mode', 'bm25', '-k', '10', '--axis=기록', '--', '질문'])
+            self.assertEqual(call['cwd'], str(index.root.resolve()))
+            child = run.call_args_list[1]
+            self.assertEqual(child.args[0][:8],
+                             ['/usr/bin/python3', '-E', '-S', '-B', '-X', 'utf8', '-m', 'brain'])
+            self.assertTrue(call['no_bytecode'])
+            self.assertNotIn('TEST_BRAIN_DO_NOT_FORWARD', call['env'])
+            log = json.loads((tmp / 'brain-bin/search.log').read_text())
+            self.assertGreater(log['search'], 0)
+            self.assertNotIn('질문', json.dumps(log, ensure_ascii=False))
+
+    def test_injected_options_cannot_change_command_or_enable_models(self):
+        import brain_search as b
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/private/tmp')) as directory:
+            tmp = Path(directory)
+            index = self.fixture_index(tmp)
+            calls = index.root / 'calls.jsonl'
+            with b.SearchRelay(tmp, index):
+                for argv in (('index',), ('rec',), ('embed',), ('search', '문서', '--ce'),
+                             ('search', '문서', '--source', 'conv'), ('search', '문서', '--include-closed')):
+                    with self.subTest(argv=argv):
+                        rejected = self.worker_search(tmp, *argv)
+                        self.assertEqual(rejected.returncode, 1)
+                        self.assertEqual(rejected.stdout, '')
+                self.assertFalse(calls.exists())
+                for mode in ('bm25', 'vec', 'hybrid'):
+                    result = self.worker_search(tmp, 'search', '--axis=--ce', '--mode', mode, '--', '--ce')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('검색 결과 --ce', result.stdout)
+            invocations = [json.loads(line)['args'] for line in calls.read_text().splitlines()]
+            self.assertEqual(len(invocations), 3)
+            for args in invocations:
+                self.assertEqual(args, ['search', '--json', '--no-related', '--source', 'docs',
+                                        '--mode', 'bm25', '-k', '40', '--axis=--ce', '--', '--ce'])
+
+    def test_subprocess_failures_return_safe_errors_and_next_request_works(self):
+        import brain_search as b
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/private/tmp')) as directory:
+            tmp = Path(directory)
+            index = self.fixture_index(tmp)
+            with b.SearchRelay(tmp, index) as relay, mock.patch.object(b, 'SEARCH_TIMEOUT', 2):
+                for query, message in (('slow', '시간 제한'), ('exit', '종료 코드 7'),
+                                       ('broken', 'JSON'), ('wrong shape', 'JSON')):
+                    with self.subTest(query=query):
+                        failed = self.worker_search(tmp, 'search', query)
+                        self.assertEqual(failed.returncode, 1)
+                        self.assertEqual(failed.stdout, '')
+                        self.assertIn(message, failed.stderr)
+                        self.assertNotIn('private', failed.stderr)
+                        self.assertTrue(relay.thread.is_alive())
+                        recovered = self.worker_search(tmp, 'search', '다음 요청')
+                        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                        self.assertIn('다음 요청', recovered.stdout)
+
+                with mock.patch.object(b, 'BRAIN_PYTHON', str(tmp / 'missing-python')):
+                    missing = self.worker_search(tmp, 'search', '질문')
+                self.assertEqual(missing.returncode, 1)
+                self.assertIn('찾을 수 없', missing.stderr)
+                empty = self.worker_search(tmp, 'search', 'empty')
+                self.assertEqual(empty.returncode, 0, empty.stderr)
+                self.assertIn('결과 없음', empty.stdout)
 
     def test_response_write_timeout_returns_error(self):
         import brain_search as b
@@ -157,48 +230,6 @@ class BrainRelayTests(unittest.TestCase):
                 self.assertEqual(recovered.returncode, 0, recovered.stderr)
                 self.assertIn('검색 결과', recovered.stdout)
 
-    def fixture_index(self, root):
-        import brain_search as b
-        (root / 'brain').mkdir()
-        (root / 'data').mkdir()
-        for name in ('__init__.py', 'text.py', 'embed.py', 'search.py'):
-            shutil.copyfile(ROOT.parent / 'brain/brain' / name, root / 'brain' / name)
-        chunks = [dict(path='/tmp/decision.md', heading='결정', text='질문 검색 결정', axis='engineering',
-                       start=2, end=5, mtime=1),
-                  dict(path=str(Path.home() / '.claude/projects/test/memory/secret.md'), heading='비밀',
-                       text='질문 검색 비밀', axis='engineering', start=1, end=3, mtime=1)]
-        (root / 'data/chunks.jsonl').write_text('\n'.join(map(json.dumps, chunks)))
-        index = b.SearchIndex(root, lambda p: not h.secret_path(p))
-        index.load_modules()
-        hashes = [index.embed.text_hash(index.embed.embed_text(c)) for c in chunks]
-        (root / 'data/vectors_meta.json').write_text(json.dumps(dict(model='bge-m3', dim=2,
-            hashes=hashes, ids=['one', 'two'], file='vectors.f32.test')))
-        (root / 'data/vectors.f32.test').write_bytes(array('f', [1, 0, 1, 0]).tobytes())
-        return index
-
-    def test_real_search_library_hybrid_read_only_and_secret_filter(self):
-        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/private/tmp')) as directory:
-            root = Path(directory)
-            index = self.fixture_index(root)
-            before = {str(p): p.read_bytes() for p in root.rglob('*') if p.is_file()}
-            with mock.patch.object(index.embed, 'query_vector', return_value=[1, 0]):
-                result = index(['search', '질문'])
-            self.assertIn('/tmp/decision.md:2-5', result)
-            self.assertIn('[via=hybrid]', result)
-            self.assertNotIn('secret.md', result)
-            self.assertEqual(before, {str(p): p.read_bytes() for p in root.rglob('*') if p.is_file()})
-
-    def test_missing_vectors_and_embedding_failure_are_reported_as_bm25(self):
-        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/private/tmp')) as directory:
-            root = Path(directory)
-            index = self.fixture_index(root)
-            with mock.patch.object(index.embed, 'query_vector', return_value=None):
-                self.assertIn('[via=bm25]', index(['search', '질문']))
-            (root / 'data/vectors_meta.json').write_text(json.dumps(dict(model='bge-m3', dim=2,
-                hashes=['one'], ids=['one'], file='../record.db')))
-            self.assertIsNone(index.vectors())
-            self.assertIn('[via=bm25]', index(['search', '질문']))
-
     def test_only_search_arguments_are_accepted(self):
         import brain_search as b
         self.assertEqual(b.parse_search(['search', '질문', '-k', '3']).k, 3)
@@ -234,34 +265,46 @@ class BrainRelayTests(unittest.TestCase):
                 self.assertNotIn('질문', json.dumps(logs, ensure_ascii=False))
             self.assertFalse(relay.thread.is_alive())
 
-    def test_index_path_and_vector_metadata_cannot_escape(self):
+    def test_shutdown_waits_for_search_before_closing_descriptors(self):
         import brain_search as b
         with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/private/tmp')) as directory:
-            root = Path(directory)
-            (root / 'data').mkdir()
-            index = b.SearchIndex(root, lambda p: not h.secret_path(Path(p).expanduser()))
-            for name in ('../record.db', '/etc/passwd', 'record.db'):
-                with self.subTest(name=name), self.assertRaises(ValueError):
-                    index.read_data(name)
-            outside = root / 'outside'
-            outside.write_text('private fixture')
-            (root / 'data/chunks.jsonl').symlink_to(outside)
-            with self.assertRaises(OSError):
-                index.read_data('chunks.jsonl')
-            for path in ('~/.claude/projects/test/memory/x.md', '/tmp/.env', 'relative.md'):
-                self.assertFalse(index.visible_chunk({'path': path}))
-            self.assertTrue(index.visible_chunk({'path': '/tmp/doc.md'}))
+            entered = threading.Event()
+            release = threading.Event()
+            calls = []
 
-    def test_embedding_uses_fixed_local_model_without_proxy_or_redirect(self):
-        import brain_search as b
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = b'{"embeddings":[[3,4]]}'
-        with mock.patch.object(b.urllib.request, 'build_opener') as opener:
-            opener.return_value.open.return_value = response
-            self.assertEqual(b.query_vector('질문'), [0.6, 0.8])
-        request = opener.return_value.open.call_args.args[0]
-        self.assertEqual(request.full_url, 'http://127.0.0.1:11434/api/embed')
-        self.assertEqual(json.loads(request.data)['model'], 'bge-m3')
-        handlers = opener.call_args.args
-        self.assertEqual(handlers[0].proxies, {})
-        self.assertIsNone(handlers[1].redirect_request(None, None, 302, '', {}, 'http://example.com'))
+            def search(argv):
+                calls.append(argv[-1])
+                entered.set()
+                release.wait(5)
+                return '검색 결과\n'
+
+            relay = b.SearchRelay(Path(directory), search)
+            with relay:
+                requests = b''.join(json.dumps(dict(id=query, argv=['search', query])).encode() + b'\n'
+                                    for query in ('first', 'queued'))
+                os.write(relay.fds[0], requests)
+                self.assertTrue(entered.wait(5))
+                join = relay.thread.join
+
+                def finish_search(*args, **kwargs):
+                    try:
+                        self.assertTrue(relay.stop.is_set())
+                        self.assertFalse(relay.log.closed)
+                        for fd in relay.fds:
+                            os.fstat(fd)
+                    finally:
+                        release.set()
+                        join(*args, **kwargs)
+
+                join_search = mock.Mock(side_effect=finish_search)
+                relay.thread.join = join_search
+                fds = tuple(relay.fds)
+            join_search.assert_called_once_with()
+            self.assertFalse(relay.thread.is_alive())
+            self.assertEqual(calls, ['first'])
+            self.assertTrue(relay.log.closed)
+            for fd in fds:
+                with self.assertRaises(OSError) as caught:
+                    os.fstat(fd)
+                self.assertEqual(caught.exception.errno, errno.EBADF)
+

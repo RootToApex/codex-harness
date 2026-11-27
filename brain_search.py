@@ -1,22 +1,20 @@
 """Search-only host relay. Workers receive FIFO access, never host DB/network access."""
 import argparse
-from array import array
 import json
-import math
 import os
 from pathlib import Path
-import re
 import select
 import shlex
+import subprocess
 import sys
 import threading
 import time
-import types
-import urllib.request
-import uuid
 
 LIMIT = 65536
 WRITE_TIMEOUT = 1
+BRAIN_PYTHON = '/usr/bin/python3'
+SEARCH_TIMEOUT = 30
+OVERFETCH = 5
 
 
 class Parser(argparse.ArgumentParser):
@@ -41,140 +39,78 @@ def parse_search(argv):
     return args
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+class SearchFailure(Exception):
+    """A safe diagnostic to return to the worker."""
 
 
-def query_vector(query, cfg=None):
-    """The only network operation: fixed loopback IP/model, no proxy or redirect."""
-    request = urllib.request.Request('http://127.0.0.1:11434/api/embed',
-        json.dumps({'model': 'bge-m3', 'input': [query], 'keep_alive': '30m'}).encode(),
-        {'Content-Type': 'application/json'})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    try:
-        with opener.open(request, timeout=8) as response:
-            values = json.loads(response.read(LIMIT))['embeddings'][0]
-        norm = math.sqrt(sum(v * v for v in values)) or 1.0
-        return [v / norm for v in values]
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
-        return None
+def format_result(row):
+    path = row['path']
+    record = path.startswith('rec:')
+    location = path if record else f"{path}:{row['start']:d}-{row['end']:d}"
+    heading, via = row['heading'], row['via']
+    if not isinstance(heading, str) or via not in ('bm25', 'vec', 'hybrid'):
+        raise ValueError('잘못된 검색 결과 필드')
+    text = row['text'].strip().splitlines()
+    excerpt = next((line.strip() for line in text if line.strip()), '')
+    return f"{location}  [{heading}]  {excerpt[:80 if record else 60]} [via={via}]"
 
 
 class SearchIndex:
     def __init__(self, root, visible):
         self.root, self.visible = Path(root), visible
-        self.search = None
-        self._chunks_key = self._vectors_key = None
-        self._chunks = self._store = None
-        self._vector_name = 'vectors.f32'
         self.timings = {}
-
-    def open_data(self, name):
-        if not re.fullmatch(r'chunks\.jsonl|vectors_meta\.json|vectors\.f32(?:\.[A-Za-z0-9-]+)?', name):
-            raise ValueError('허용된 색인 파일만 읽음')
-        directory = os.open(self.root / 'data', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            return os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-        finally:
-            os.close(directory)
-
-    def read_data(self, name):
-        with os.fdopen(self.open_data(name), 'rb') as source:
-            return source.read()
-
-    def data_key(self, name):
-        try:
-            with os.fdopen(self.open_data(name), 'rb') as source:
-                stat = os.fstat(source.fileno())
-                return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        except (OSError, ValueError):
-            return None
 
     def visible_chunk(self, chunk):
         path = chunk['path']
         if path.startswith('rec:'):
-            return True  # Search the indexed record text; never open record.db.
-        expanded = Path(path).expanduser()
+            return True
+        expanded = Path(os.path.expanduser(path))
         return expanded.is_absolute() and '..' not in expanded.parts and self.visible(str(expanded))
-
-    def load_modules(self):
-        # Load only these trusted, read-only source files. exec avoids creating
-        # __pycache__ in brain; the CLI/indexer/record/LLM modules are never loaded.
-        name = '_harness_brain_' + uuid.uuid4().hex
-        for suffix in ('', '.text', '.embed', '.search'):
-            path = self.root / 'brain' / (suffix[1:] + '.py' if suffix else '__init__.py')
-            module = types.ModuleType(name + suffix)
-            module.__file__ = str(path)
-            module.__package__ = name
-            if not suffix:
-                module.__path__ = []
-            sys.modules[module.__name__] = module
-            try:
-                exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
-            except BaseException:
-                for key in list(sys.modules):
-                    if key == name or key.startswith(name + '.'):
-                        del sys.modules[key]
-                raise
-        self.search = sys.modules[name + '.search']
-        self.embed = sys.modules[name + '.embed']
-        self.embed.query_vector = query_vector
-        # Prevent the library's default loader from following metadata paths.
-        self.embed.load_store = lambda: None
-
-    def vectors(self):
-        try:
-            meta = json.loads(self.read_data('vectors_meta.json'))
-            if meta['model'] != 'bge-m3':
-                return None
-            self._vector_name = meta.get('file') or 'vectors.f32'
-            values = array('f')
-            values.frombytes(self.read_data(self._vector_name))
-            if len(values) != len(meta['hashes']) * meta['dim'] or len(meta['ids']) != len(meta['hashes']):
-                return None
-            return dict(meta, vecs=values)
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
 
     def __call__(self, argv):
         args = parse_search(argv)
-        started = time.monotonic()
-        self.timings = dict(index_load=0.0, embedding=0.0, search=0.0)
-        if self.search is None:
-            self.load_modules()
-        chunks_key = self.data_key('chunks.jsonl')
-        if self._chunks is None or chunks_key != self._chunks_key:
-            chunks = [json.loads(line) for line in self.read_data('chunks.jsonl').splitlines() if line.strip()]
-            self._chunks = [chunk for chunk in chunks if self.visible_chunk(chunk)]
-            self._chunks_key = chunks_key
-        vectors_key = (self.data_key('vectors_meta.json'), self.data_key(self._vector_name))
-        if self._vectors_key != vectors_key:
-            self._store = self.vectors()
-            self._vectors_key = (vectors_key[0], self.data_key(self._vector_name))
-        self.timings['index_load'] = time.monotonic() - started
-        cfg = {'recency_days': 30, 'recency_boost': 0.1,
-               'embed': {'model': 'bge-m3', 'topn': 100, 'weights': [0.5, 1], 'rrf_k': 60}}
-        embed = self.embed.query_vector
-        def timed_embed(*args, **kwargs):
-            started = time.monotonic()
-            try:
-                return embed(*args, **kwargs)
-            finally:
-                self.timings['embedding'] += time.monotonic() - started
-        self.embed.query_vector = timed_embed
+        # Accept the established modes on the worker side, but never enable query embedding.
+        command = [BRAIN_PYTHON, '-E', '-S', '-B', '-X', 'utf8', '-m', 'brain',
+                   'search', '--json', '--no-related', '--source', 'docs',
+                   '--mode', 'bm25', '-k', str(args.k * OVERFETCH)]
+        if args.axis is not None:
+            command.append('--axis=' + args.axis)
+        command.extend(('--', args.query))
+
         started = time.monotonic()
         try:
-            results = self.search.search(args.query, args.k, args.axis, chunks=self._chunks,
-                                         cfg=cfg, mode=args.mode, store=self._store)
+            result = subprocess.run(command, cwd=self.root, env={'PATH': '/usr/bin:/bin'},
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=SEARCH_TIMEOUT)
+        except FileNotFoundError:
+            raise SearchFailure('brain 검색 명령 또는 작업 폴더를 찾을 수 없음') from None
+        except subprocess.TimeoutExpired:
+            raise SearchFailure(f'brain 검색 시간 제한({SEARCH_TIMEOUT}초) 초과') from None
+        except OSError:
+            raise SearchFailure('brain 검색 명령을 시작할 수 없음') from None
         finally:
-            self.embed.query_vector = embed
-            self.timings['search'] = max(0.0, time.monotonic() - started - self.timings['embedding'])
-        output = ['(읽기 전용 문서·기록 색인 검색; via=bm25이면 임베딩 미사용)']
-        output.extend(self.search.fmt(r) + ' [via=' + r['via'] + ']' for r in results)
-        if not results:
-            output.append('(결과 없음)')
-        return '\n'.join(output) + '\n'
+            self.timings = {'search': time.monotonic() - started}
+        if result.returncode:
+            raise SearchFailure(f'brain 검색 명령 종료 코드 {result.returncode}')
+
+        output = []
+        try:
+            rows = json.loads(result.stdout.decode('utf-8'))
+            if not isinstance(rows, list):
+                raise ValueError('검색 결과 배열 필요')
+            for row in rows:
+                if self.visible_chunk(row):
+                    output.append(format_result(row))
+                    if len(output) == args.k:
+                        break
+            if not output:
+                output.append('(결과 없음)')
+            output.insert(0, '(읽기 전용 문서·기록 색인 검색; via=bm25이면 임베딩 미사용)')
+            rendered = '\n'.join(output) + '\n'
+            rendered.encode('utf-8')
+            return rendered
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            raise SearchFailure('brain 검색 결과 JSON 형식 오류') from None
 
 
 class SearchRelay:
@@ -205,11 +141,11 @@ class SearchRelay:
 
     def __exit__(self, *args):
         self.stop.set()
-        if hasattr(self, 'thread'):
-            self.thread.join(timeout=10)
+        if hasattr(self, 'thread') and self.thread.ident is not None:
+            self.thread.join()
         for fd in self.fds:
             os.close(fd)
-        if hasattr(self, 'log') and (not hasattr(self, 'thread') or not self.thread.is_alive()):
+        if hasattr(self, 'log'):
             self.log.close()
 
     def write_response(self, response):
@@ -249,7 +185,7 @@ class SearchRelay:
             if len(pending) > LIMIT:
                 pending = b''
                 continue
-            while b'\n' in pending:
+            while b'\n' in pending and not self.stop.is_set():
                 line, pending = pending.split(b'\n', 1)
                 request = {}
                 started = time.monotonic()
@@ -262,6 +198,9 @@ class SearchRelay:
                     parse_search(request.get('argv'))
                     output = self.search(request['argv'])
                     code = 0
+                except SearchFailure as error:
+                    output = str(error) + '\n'
+                    code = 1
                 except Exception as error:
                     output = 'brain 검색 거부/실패: ' + type(error).__name__ + '\n'
                     code = 1
