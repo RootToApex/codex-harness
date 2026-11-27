@@ -11,7 +11,6 @@ import base64
 import contextlib
 import ctypes
 import difflib
-import errno
 import fnmatch
 import hashlib
 import json
@@ -308,6 +307,9 @@ def in_scope(rel, scopes):
 def instruction(path):
     try:
         obj = read_json(path)
+    except (OSError, ValueError) as e:
+        raise HarnessError('지시서 읽기 실패: ' + str(e), 2) from None
+    try:
         if isinstance(obj, dict) and isinstance(obj.get('model'), str) and not obj['model'].strip():
             raise HarnessError('모델을 명시하라. 고를 수 있는 모델은 codex debug models 로 확인', 2)
         if isinstance(obj, dict) and (obj.get('model_reason') is None or
@@ -315,7 +317,7 @@ def instruction(path):
             raise HarnessError('모델을 고른 근거(model_reason)를 적어라 — 그 작업의 범위·난도·앞선 실패·검증 방법 등 사실로', 2)
         validate_schema(obj, read_json(ROOT / 'schemas/instruction.schema.json'), instruction_schema=True)
     except (OSError, ValueError) as e:
-        raise HarnessError('지시서 읽기 실패: ' + str(e), 2)
+        raise HarnessError('지시서 스키마 읽기 실패: ' + str(e), 2) from e
     target = Path(obj['target_dir']).expanduser()
     if not target.is_absolute() or not target.is_dir() or target.is_symlink():
         raise HarnessError('target_dir는 실제 절대 디렉터리여야 함', 4)
@@ -342,7 +344,18 @@ def instruction(path):
         if check['id'] in seen:
             raise HarnessError('검사 ID 중복', 2)
         seen.add(check['id'])
-        safe_path(target, check['cwd'])
+        cwd = safe_path(target, check['cwd'])
+        if check['actor'] == 'harness':
+            rel = cwd.relative_to(target).as_posix()
+            if rel == '.':
+                continue
+            scopes = obj['read_scope'] + obj['write_scope']
+            write_parent = any(s.startswith(rel + '/') for s in obj['write_scope'])
+            read_parent = any(s.startswith(rel + '/') and (target / s).exists() for s in obj['read_scope'])
+            if (secret_path(cwd) or cwd.is_file() or
+                    any(p.is_file() for p in cwd.parents if target in p.parents) or
+                    not (write_parent or cwd.is_dir() and (in_scope(rel, scopes) or read_parent))):
+                raise HarnessError('검사 cwd가 작업 범위의 디렉터리가 아님: ' + rel, 4)
     return obj
 
 
@@ -350,9 +363,10 @@ def worker_home():
     return Path(os.environ.get('HARNESS_WORKER_HOME', '~/.codex-worker')).expanduser().resolve()
 
 
-def model_cli_env(tmp=None):
+def model_cli_env(tmp=None, *, source=None):
     # Environment allowlist and git hook suppression.
-    env = {k: os.environ[k] for k in PASS_ENV if k in os.environ}
+    source = os.environ if source is None else source
+    env = {k: source[k] for k in PASS_ENV if k in source}
     env.update(HOME=str(worker_home()), CODEX_HOME=str(worker_home()), SHELL='/bin/sh',
                GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.hooksPath',
                GIT_CONFIG_VALUE_0='/dev/null', GIT_CONFIG_NOSYSTEM='1',
@@ -360,8 +374,8 @@ def model_cli_env(tmp=None):
     command = configured_command()
     if any(Path(v).resolve() == ROOT / 'tests/fake_codex.py' for v in command):
         for key in ('FAKE_CODEX_SCENARIO', 'FAKE_CODEX_TRACE', 'GIT_CEILING_DIRECTORIES'):
-            if key in os.environ:
-                env[key] = os.environ[key]
+            if key in source:
+                env[key] = source[key]
     if tmp:
         env['TMPDIR'] = str(tmp)
         env['PATH'] = str(Path(tmp) / 'brain-bin') + os.pathsep + env.get('PATH', os.defpath)
@@ -444,7 +458,7 @@ def policy_fingerprint(store, job):
     work = store.root / 'work' / job['job_id'] / 'tree'
     paths = config_paths(Path(job['target_dir'])) + config_paths(work)
     configs = {str(p): digest(p.read_bytes()) if p.is_file() else None for p in paths}
-    env = model_cli_env()
+    env = model_cli_env(source=job.get('supervisor_environment') or None)
     for key in ('FAKE_CODEX_SCENARIO', 'FAKE_CODEX_TRACE'):
         env.pop(key, None)
     return digest(canonical({'configs': configs, 'home': str(worker_home()),
@@ -864,7 +878,12 @@ class Store:
                               (job['job_id'],)).fetchone()[0]
         run_id = uuid.uuid4().hex
         raw = self.root / 'jobs' / job['job_id'] / run_id
-        content = Path(input_path).read_bytes()
+        try:
+            content = Path(input_path).read_bytes()
+            content.decode('utf-8')
+        except (OSError, UnicodeError) as exc:
+            label = '지시서' if seq == 1 else '--input 답변 파일'
+            raise HarnessError(label + ' 읽기 실패: ' + str(exc), 2, job['job_id']) from None
         run = {'run_id': run_id, 'job_id': job['job_id'], 'sequence': seq,
                'input_path': str(raw / 'input.txt'), 'input_hash': digest(content),
                'pending_input': base64.b64encode(content).decode(),
@@ -1069,6 +1088,10 @@ def prepare(store, job):
     if baseline != snapshot(target, scopes):
         raise HarnessError('준비 중 원본 변경', 4)
     (work / '.harness-tmp').mkdir()
+    for check in ins.get('checks', []):
+        if check['actor'] == 'harness':
+            # The snapshot stores files only, so an explicitly checked empty directory needs creating.
+            safe_path(work, check['cwd']).mkdir(parents=True, exist_ok=True)
     baseline_path = store.root / 'jobs' / job['job_id'] / 'baseline.json'
     save_json(baseline_path, baseline)
     store.patch(job['job_id'], baseline_path=str(baseline_path),
@@ -1291,6 +1314,18 @@ def _kill_group(proc):
     proc._harness_group_killed = True
 
 
+def guarded_result(proc):
+    path = getattr(proc, '_harness_guard_result', None)
+    if path is not None:
+        try:
+            result = read_json(path)
+        except FileNotFoundError:
+            pass  # The watcher itself failed before observing a child result.
+        else:
+            return result['exit_code'], result['timed_out']
+    return proc.returncode, False
+
+
 def run_guarded(cmd, *, input, cwd, env, timeout, idle_timeout, raw, on_spawn, cancelled, launcher=None):
     """Run with concurrent stdin/stdout/stderr + durable raw streams."""
     proc = (launcher or subprocess.Popen)(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1350,7 +1385,8 @@ def run_guarded(cmd, *, input, cwd, env, timeout, idle_timeout, raw, on_spawn, c
         feeder.join(timeout=1)
         if any(t.is_alive() for t in readers):
             raise HarnessError('출력 파이프 회수 실패')
-        return proc.returncode, stop
+        rc, timed_out = guarded_result(proc)
+        return rc, stop or ('total_timeout' if timed_out else None)
     finally:
         _kill_group(proc)
         proc.wait(timeout=5)
@@ -1358,9 +1394,13 @@ def run_guarded(cmd, *, input, cwd, env, timeout, idle_timeout, raw, on_spawn, c
 
 def timeout_value(mode, which):
     default = {'research': {'IDLE': 600, 'TOTAL': 1800}, 'edit': {'IDLE': 900, 'TOTAL': 3600}}[mode][which]
-    value = float(os.environ.get('HARNESS_' + which + '_TIMEOUT', default))
+    key = 'HARNESS_' + which + '_TIMEOUT'
+    try:
+        value = float(os.environ.get(key, default))
+    except ValueError:
+        raise HarnessError(key + '는 양의 초여야 함', 2) from None
     if not math.isfinite(value) or value <= 0:
-        raise HarnessError('잘못된 타임아웃 설정', 2)
+        raise HarnessError(key + '는 양의 초여야 함', 2)
     return value
 
 
@@ -1414,14 +1454,15 @@ def interpreter_diagnostic(command, sandbox_prefix, work, cwd, env, timeout, rec
                                     start_new_session=True)
             on_start(proc)
             try:
-                result['sandbox_exit_code'] = proc.wait(timeout=timeout)
+                proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 result['error'] = 'timeout'
             finally:
                 _kill_group(proc)
                 proc.wait(timeout=5)
-            result['exit_code'] = proc.returncode
-            if proc.returncode == 124:
+            exit_code, timed_out = guarded_result(proc)
+            result['exit_code'] = result['sandbox_exit_code'] = exit_code
+            if timed_out:
                 result['error'] = 'timeout'
             if 'error' not in result:
                 safe_path(work, receipt.relative_to(work).as_posix())
@@ -1548,15 +1589,16 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
                 dirs[-1]['process'] = proc_identity(proc.pid)
                 store.patch_run(run['run_id'], temporary_dirs=dirs)
                 try:
-                    record['sandbox_exit_code'] = proc.wait(timeout=timeout)
+                    proc.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
                     record['error'] = 'timeout'
                 finally:
                     _kill_group(proc)
                     proc.wait(timeout=5)
                     record['duration_seconds'] = time.monotonic() - check_started
-                record['exit_code'] = proc.returncode
-                if proc.returncode == 124:
+                exit_code, timed_out = guarded_result(proc)
+                record['exit_code'] = record['sandbox_exit_code'] = exit_code
+                if timed_out:
                     record['error'] = 'timeout'
                 if 'error' not in record:
                     safe_path(work, receipt.relative_to(work).as_posix())
@@ -1572,7 +1614,7 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
                             record['error'] = 'sandbox_execution_error: invalid receipt'
                         else:
                             record['exit_code'] = result['exit_code']
-                            record['passed'] = result['exit_code'] == 0 and proc.returncode == 0
+                            record['passed'] = result['exit_code'] == 0 and exit_code == 0
         except (OSError, ValueError, HarnessError) as exc:
             record['error'] = str(exc)
         finally:
@@ -1808,7 +1850,7 @@ def execution_reason(parsed, rc, stop, report_errors, report, stderr):
     if stop:
         return stop
     elif parsed['errors'] or rc != 0:
-        return 'total_timeout' if rc == 124 else classify_errors(parsed['errors'], stderr)
+        return classify_errors(parsed['errors'], stderr)
     elif parsed['invalid_jsonl']:
         return 'jsonl_format_error'
     elif not parsed['completed']:
@@ -1887,7 +1929,7 @@ def execute(store, job):
         usage = ({'values': parsed['usage'], 'source': str(raw / 'stdout.jsonl'),
                   'completeness': 'observed', 'semantics': 'unverified', 'aggregate': False}
                  if parsed['usage'] is not None else _record_killed_usage(thread))
-        store.patch_run(run['run_id'], thread_id=thread, exit_code=rc, ended=time.time(),
+        store.patch_run(run['run_id'], thread_id=thread, exit_code=rc, stop_reason=stop, ended=time.time(),
                         events=parsed['events'], usage=usage, errors=parsed['errors'])
         store.patch(job['job_id'], thread_id=thread)
         run = store.patch_run(run['run_id'], outputs=collect_outputs(run))
@@ -2066,6 +2108,7 @@ def guarded_popen(store, job, run, kind, command, timeout, **kwargs):
     proc = subprocess.Popen([*GUARD_ENTRY, job['job_id'],run['run_id'],watcher,str(spec)],
                             env=supervisor_environment(job), **kwargs)
     proc._harness_guarded = True
+    proc._harness_guard_result = spec.with_suffix('.result.json')
     try:
         activate_resource(store,watcher,proc_identity(proc.pid))
     except BaseException:
@@ -2285,6 +2328,8 @@ def start(store, path, *, request_id=None):
     def action():
         check_worker_home()
         ins = instruction(path)
+        timeout_value(ins['mode'], 'IDLE')
+        timeout_value(ins['mode'], 'TOTAL')
         target = Path(ins['target_dir'])
         if target == store.root or store.root in target.parents or target == worker_home() or worker_home() in target.parents:
             raise HarnessError('기록/인증 저장소를 대상으로 삼을 수 없음', 4)
@@ -2305,7 +2350,7 @@ def start(store, path, *, request_id=None):
             if (existing.get('responsible', {}).get('kind') == 'session' and
                     existing['responsible'].get('id') == store.caller['session_id'] and
                     existing['instruction_hash'] == fingerprint and existing['state'] in {'queued', 'running'} | RESUMABLE):
-                return summary(store, existing)
+                return dict(summary(store, existing), deduplicated=True)
         job_id = uuid.uuid4().hex
         raw = store.root / 'jobs' / job_id
         mcp_names = _configured_mcp_names(config_paths(target) + config_paths(store.root / 'work' / job_id / 'tree'))
@@ -2325,8 +2370,8 @@ def start(store, path, *, request_id=None):
             for key in ('responsible','created_by','origin_cwd'):
                 job.pop(key, None)
         job['target_identity'] = directory_identity(target)
-        job['policy_hash'] = policy_fingerprint(store, job)
         job['supervisor_environment'] = supervisor_environment(job)
+        job['policy_hash'] = policy_fingerprint(store, job)
         store.put(job)
         if context:
             store.db.execute('UPDATE jobs SET fence=? WHERE job_id=?', (context['epoch'],job_id))
@@ -2435,8 +2480,11 @@ def resume_job(store, job_id, input_path, **request):
         if state not in RESUMABLE:
             raise HarnessError(f'이어서 할 수 없는 상태({state})입니다. {next_job_commands(state)}.', 2, job_id)
         if not resumable(job):
-            job.update(state='failed', reason='thread 또는 작업 폴더·checkpoint 유실')
+            job.update(state='failed', reason='thread 또는 작업 폴더·checkpoint 유실',
+                       cleanup={'ok': False, 'pending': True, 'retained': False, 'reason': '정리 대기'})
             store.put(job)
+            store.db.execute("UPDATE resources SET state='live' WHERE job_id=? "
+                             "AND kind IN ('workspace','worktree') AND state='retained_for_resume'", (job_id,))
             value = summary(store, job)
             value.update(rejected=True, code=2)
             return value
@@ -2452,10 +2500,8 @@ def resume_job(store, job_id, input_path, **request):
             raise HarnessError('재개 작업 폴더가 보존 시점과 다름', 4, job_id)
         try:
             Path(input_path).read_text(encoding='utf-8')
-        except OSError as exc:
-            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG):
-                raise
-            raise HarnessError('--input에는 읽을 수 있는 답변 파일 경로가 필요합니다.', 2, job_id) from exc
+        except (OSError, UnicodeError):
+            raise HarnessError('--input에는 읽을 수 있는 답변 파일 경로가 필요합니다.', 2, job_id) from None
         prepare_write_parents(Path(job['work_dir']), job['instruction'])
         result = enqueue(store, job, input_path)
         admitted.append(job)
@@ -2731,33 +2777,33 @@ class Parser(argparse.ArgumentParser):
 
 
 def parse_args(argv):
-    p = Parser(add_help=False)
+    p = Parser()
     sub = p.add_subparsers(dest='command', required=True, parser_class=Parser)
-    a = sub.add_parser('migrate', add_help=False)
+    a = sub.add_parser('migrate')
     a.add_argument('--dry-run', action='store_true')
     a.add_argument('--restore')
     a.add_argument('--wait-seconds', type=float, default=60)
     a.add_argument('--remote-execution', action='store_true')
-    a = sub.add_parser('remote', add_help=False)
+    a = sub.add_parser('remote')
     a.add_argument('host')
     a.add_argument('remote_args', nargs=argparse.REMAINDER)
-    a = sub.add_parser('_remote', add_help=False)
+    a = sub.add_parser('_remote')
     a.add_argument('--owner-session')
     a.add_argument('--owner-epoch', type=int)
-    a = sub.add_parser('fence', add_help=False)
+    a = sub.add_parser('fence')
     a.add_argument('job_id')
     a.add_argument('--at-least', type=int, required=True)
     a.add_argument('--request-id')
     for command in ('cancel-request','take-request'):
-        a = sub.add_parser(command, add_help=False)
+        a = sub.add_parser(command)
         a.add_argument('target_request')
         a.add_argument('--request-id', required=True)
         a.add_argument('--expect-epoch', '--owner-epoch', dest='expect_epoch', type=int, required=True)
-    a = sub.add_parser('start', add_help=False)
+    a = sub.add_parser('start')
     a.add_argument('--instruction', required=True)
     a.add_argument('--request-id', required=True)
     for cmd in ('wait', 'result', 'cancel', 'resume', 'apply', 'recover-apply', 'close', 'handoff', 'take', '_supervise'):
-        a = sub.add_parser(cmd, add_help=False)
+        a = sub.add_parser(cmd)
         a.add_argument('job_id')
         if cmd == '_supervise':
             a.add_argument('--run-id', required=True)
@@ -2793,11 +2839,11 @@ def parse_args(argv):
         if cmd in ('close', 'cancel', 'apply'):
             a.add_argument('--keep-current', action='store_true')
             a.add_argument('--ack-files', nargs='*')
-    a = sub.add_parser('obligations', add_help=False)
+    a = sub.add_parser('obligations')
     a.add_argument('--session')
-    a = sub.add_parser('reconcile', add_help=False)
+    a = sub.add_parser('reconcile')
     a.add_argument('--once', action='store_true')
-    a = sub.add_parser('status', add_help=False)
+    a = sub.add_parser('status')
     a.add_argument('job_id', nargs='?')
     a.add_argument('--request-id')
     a.add_argument('--json', action='store_true')
@@ -2828,7 +2874,10 @@ def main(argv=None):
         if args.command == 'migrate':
             return migration.migrate(state_dir(), args.dry_run, args.restore, args.wait_seconds, args.remote_execution)
         if args.command == 'obligations':
-            sid = lc.session_id(args.session or os.environ.get('CLAUDE_CODE_SESSION_ID'))
+            try:
+                sid = lc.session_id(args.session or os.environ.get('CLAUDE_CODE_SESSION_ID'))
+            except ValueError as exc:
+                raise HarnessError(str(exc), 2) from None
             result, _ = lc.load_obligations(state_dir(), sid)
             result.update(job_id=None, state='obligations', reason='', result_path=str(state_dir()), session_id=sid)
             print(json.dumps(result, ensure_ascii=False))

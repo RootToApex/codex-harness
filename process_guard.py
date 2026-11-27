@@ -1,5 +1,4 @@
 """A small independent watchdog; argv carries job/run/resource recovery tokens."""
-import json
 import os
 from pathlib import Path
 import signal
@@ -25,10 +24,12 @@ def main(argv=None):
         deadline = time.monotonic() + spec['timeout']
         while proc.poll() is None and not stopped[0] and time.monotonic() < deadline:
             time.sleep(0.03)
-        timed_out = proc.poll() is None
+        timed_out = proc.poll() is None and not stopped[0]
         h.coalition.guard_reap(spec['coalition'], spec['supervisor'])
         proc.wait(timeout=3)
-        return 124 if timed_out else proc.returncode
+        h.save_json(Path(spec_path).with_suffix('.result.json'),
+                    {'exit_code': proc.returncode, 'timed_out': timed_out})
+        return proc.returncode
     finally:
         try:
             if proc is not None and proc.poll() is None:

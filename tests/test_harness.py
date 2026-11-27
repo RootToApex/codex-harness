@@ -49,7 +49,7 @@ class ReadmeCliTests(unittest.TestCase):
     def test_readme_top_block_commands_parse(self):
         block = (ROOT / 'README.md').read_text().split('```text', 1)[1].split('```', 1)[0]
         replacements = dict(JOB_ID='a' * 32, SHA256='b' * 64, REV='2', EPOCH='3')
-        for command in ('START', 'RESUME', 'REVIEW', 'APPLY', 'CANCEL', 'CLOSE', 'HANDOFF'):
+        for command in ('START', 'RESUME', 'REVIEW', 'APPLY', 'CANCEL', 'CLOSE', 'HANDOFF', 'TAKE', 'RECOVER'):
             replacements[command + '_ID'] = command.lower() + '-request'
         commands = [shlex.split(line)[2:] for line in block.splitlines()
                     if line.startswith('python3 harness.py ')]
@@ -262,6 +262,13 @@ class HarnessTests(unittest.TestCase):
                 self.assertTrue(Path(record['stderr_path']).exists())
                 self.assertTrue((self.state / 'work' / job).exists())
                 self.cli('apply', job, '--reviewed-hash', self.review(job), expect=4)
+
+    def test_check_exit_124_is_a_completed_failure(self):
+        self.harness_check('raise SystemExit(124)')
+        record = self.wait(self.start())['verification'][0]
+        self.assertEqual(record['exit_code'], 124)
+        self.assertFalse(record['passed'])
+        self.assertNotIn('error', record)
 
     def test_harness_check_timeout_reaps_group(self):
         self.env['HARNESS_CHECK_TIMEOUT'] = '0.3'
@@ -869,6 +876,7 @@ class HarnessTests(unittest.TestCase):
         ids = {v['job_id'] for v in values}
         self.jobs.extend(ids)
         self.assertEqual(len(ids), 1, values)
+        self.assertEqual(sum(v.get('deduplicated', False) for v in values), 2)
         job = next(iter(ids))
         self.await_worker(job)
         with contextlib.closing(sqlite3.connect(self.state / 'harness.sqlite3')) as db:
