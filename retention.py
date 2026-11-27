@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import os
 from pathlib import Path
+import signal
 import stat
 import time
 
@@ -14,6 +15,12 @@ BASELINE_CURSOR_STAGE = -4
 def check_deadline(deadline):
     if time.monotonic() >= deadline:
         raise h.ReconcileBudget('baseline 정리 시간 몫 소진')
+
+
+def resume_timer(expires):
+    remaining = expires - time.monotonic()
+    if remaining > 0:
+        signal.setitimer(signal.ITIMER_REAL, remaining)
 
 
 def candidates(store, deadline):
@@ -66,7 +73,7 @@ def prune_baseline(store, job_id, deadline):
                 except BlockingIOError:
                     return dict(status='deferred', reason='실행 중')
                 check_deadline(deadline)
-                with store.transaction():
+                with contextlib.ExitStack() as after_commit, store.transaction():
                     job = store.get(job_id)
                     if (job['state'] not in h.TERMINAL or not job.get('baseline_path') or
                             job.get('baseline_pruned')):
@@ -102,15 +109,18 @@ def prune_baseline(store, job_id, deadline):
                         if not stat.S_ISREG(info.st_mode):
                             raise h.HarnessError('baseline 일반 파일 아님')
                         check_deadline(deadline)
+                        # Commit the byte count before accepting another budget interrupt.
+                        if getattr(store, 'reconciling', False):
+                            remaining, _ = signal.setitimer(signal.ITIMER_REAL, 0)
+                            if remaining:
+                                after_commit.callback(resume_timer, time.monotonic() + remaining)
                         try:
                             os.unlink('baseline.json', dir_fd=folder)
                         except FileNotFoundError:
                             result = dict(status='already_missing', bytes=None)
                         else:
                             result = dict(status='pruned', bytes=info.st_size)
-                    check_deadline(deadline)
                     store.patch(job_id, baseline_pruned=dict(at=time.time(), **result))
-                    check_deadline(deadline)
                 return result
             finally:
                 os.close(lock)

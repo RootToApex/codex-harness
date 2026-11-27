@@ -531,15 +531,6 @@ def allocate_run_tmp(store, job, run, kind):
     return path
 
 
-def cleanup_run_temps(store, job, run):
-    if group_alive(run.get('process')):
-        raise HarnessError('일꾼 생존; 임시 폴더 유지')
-    for record in run.get('temporary_dirs', []):
-        if group_alive(record.get('process')):
-            raise HarnessError('검사 생존; 임시 폴더 유지')
-        remove_run_tmp(record, job['job_id'])
-
-
 def permission_args(ins, work, outputs, store_root, mcp_names, tmp_dir, *, previous_outputs=()):
     """Single source for all new/resumed workers' mode, environment and tool policy."""
     # Read-only defaults prevent implicit cwd writes outside write_scope.
@@ -928,7 +919,7 @@ def snapshot(root, scopes=None):
         for name in list(dirs):
             p = d / name
             rel = p.relative_to(root).as_posix()
-            if rel in ('.git', '.harness-tmp'):
+            if rel in ('.git', '.harness-tmp') or name == '.harness-held':
                 dirs.remove(name)
             elif p.is_symlink():
                 dirs.remove(name)
@@ -2158,6 +2149,8 @@ def summary(store, job):
             'excluded_secrets': job.get('excluded_secrets', []),
             'apply_result': job.get('apply_result'),
             'trial_settings': list(TRIAL_SETTINGS)}
+    if job.get('apply_recovery'):
+        value['apply_recovery'] = job['apply_recovery']
     if job.get('remote_managed'):
         value.pop('responsible', None)
         value['fence'] = job.get('fence', 0)
@@ -2204,7 +2197,7 @@ def accept_request(store, command, job_id, options, action, **kwargs):
 
 
 def _accept_request(store, command, job_id, options, action, *, request_id=None,
-                   expect_revision=None, expect_epoch=1, external=False):
+                   expect_revision=None, expect_epoch=1, external=False, prepare=None):
     request_id = request_id or uuid.uuid4().hex  # Python callers may allocate locally; CLI requires it.
     fingerprint = request_fingerprint(command, job_id, dict(options, session_id=os.environ.get('CLAUDE_CODE_SESSION_ID'), expect_revision=expect_revision,
                                                            expect_epoch=expect_epoch))
@@ -2216,6 +2209,19 @@ def _accept_request(store, command, job_id, options, action, *, request_id=None,
         process = lc.process_identity()
     except (ValueError, OSError) as exc:
         raise HarnessError(str(exc), 2, job_id) from exc
+    prepared_revision = None
+    preparation_error = None
+    if prepare is not None and not store.db.execute('SELECT 1 FROM requests WHERE request_id=?', (request_id,)).fetchone():
+        try:
+            candidate = store.get(job_id)
+        except HarnessError:
+            pass  # Admission below still records a missing job as a rejection.
+        else:
+            prepared_revision = candidate['revision']
+            try:
+                prepare(candidate)
+            except (HarnessError, OSError, ValueError) as exc:
+                preparation_error = exc
     with store.transaction():
         try:
             if not context:
@@ -2262,6 +2268,11 @@ def _accept_request(store, command, job_id, options, action, *, request_id=None,
                         raise HarnessError('주인 없는 작업만 take 가능', 2, job_id)
                 elif owner['kind'] != 'session' or owner['id'] != who['session_id']:
                     raise HarnessError('이 세션이 책임자인 작업만 처분 가능', 2, job_id)
+                if prepare is not None:
+                    if job['revision'] != prepared_revision:
+                        raise HarnessError('revision 또는 epoch 불일치', 4, job_id)
+                    if preparation_error is not None:
+                        raise preparation_error
                 store.db.execute('INSERT INTO ops(op_id,job_id,command,instance,process,epoch) VALUES(?,?,?,?,?,?)',
                                  (op_id, job_id, command, who['instance'], json.dumps(process), expect_epoch))
             result = action()
@@ -2400,7 +2411,7 @@ def wait_job(store, job_id, timeout=None):
     waiter = uuid.uuid4().hex
     with store.transaction():
         try:
-            lc.register(store.db, who, process['start'])
+            who = lc.register(store.db, who, process['start'])
         except ValueError as exc:
             raise HarnessError(str(exc), 2, job_id) from exc
         job = store.get(job_id)
@@ -2518,11 +2529,18 @@ def resume_job(store, job_id, input_path, **request):
 
 
 def dispose_job(store, command, job_id, options, **request):
+    prepare = None
+    if command in ('cancel', 'close'):
+        legacy = store.db.execute("SELECT json_extract(data,'$.legacy_bundle') FROM jobs WHERE job_id=?",
+                                  (job_id,)).fetchone()
+        if legacy and legacy[0]:
+            prepare = lambda job: migration.acknowledge(job, options)
+
     def action():
         job = store.get(job_id)
         state = job['state']
-        if command in ('cancel','close'):
-            migration.acknowledge(job, options)
+        if command in ('cancel', 'close') and job.get('legacy_bundle') and prepare is None:
+            raise HarnessError('이행 뒤 작업이 바뀜: 최신 revision으로 다시 요청', 4, job_id)
         if command == 'cancel':
             if state not in {'queued', 'running', 'review_ready', 'failed'} | RESUMABLE and not (state == 'apply_interrupted' and job.get('legacy_suspect')):
                 raise HarnessError('중단할 수 없는 상태', 2, job_id)
@@ -2558,8 +2576,9 @@ def dispose_job(store, command, job_id, options, **request):
         elif command == 'handoff':
             if state in TERMINAL or not (options.get('note') or '').strip():
                 raise HarnessError('열린 작업과 --note 필요', 2, job_id)
+            job['previous_sessions'] = sorted(set(job.get('previous_sessions', []) + [job['responsible']['id']]))
             job['responsible'] = {'kind': 'owner', 'id': None, 'epoch': job['responsible']['epoch'] + 1,
-                                  'since': time.time(), 'reason': 'handoff'}
+                                  'since': time.time(), 'reason': 'handoff', 'note': options['note']}
         elif command == 'take':
             if state in TERMINAL or job['responsible']['kind'] != 'owner':
                 raise HarnessError('주인 없는 열린 작업만 take 가능', 2, job_id)
@@ -2575,7 +2594,7 @@ def dispose_job(store, command, job_id, options, **request):
             store.db.execute("UPDATE resources SET state='live',next_action='cleanup' WHERE job_id=? AND kind IN ('workspace','worktree')",
                              (job_id,))
         return summary(store, job)
-    result, code, _ = accept_request(store, command, job_id, options, action, **request)
+    result, code, _ = accept_request(store, command, job_id, options, action, prepare=prepare, **request)
     return result, code
 
 
@@ -2671,8 +2690,7 @@ def check_directory_identity(path, record, *, job_id=None, record_current=False)
 def apply_job(store, job_id, reviewed_hash, verification, *, partial=False, remaining=None, note=None, keep_current=False, ack_files=None, **request):
     options = dict(reviewed_hash=reviewed_hash, verification=str(verification) if verification else None,
                    partial=partial, remaining=remaining, note=note, keep_current=keep_current, ack_files=ack_files)
-    def action():
-        job = store.get(job_id)
+    def prepare(job):
         effective_state = job['state']
         if job.get('legacy_suspect') and effective_state == 'apply_interrupted':
             if migration.comparison(job, checked_bundle(job)) != 'after':
@@ -2694,8 +2712,8 @@ def apply_job(store, job_id, reviewed_hash, verification, *, partial=False, rema
             raise HarnessError('미검토 또는 검토 지문 불일치', 4, job_id)
         bundle = checked_bundle(job)
         apply_v2.preflight(Path(job['target_dir']), bundle['entries'])
-        return summary(store, job)
-    result, code, token = accept_request(store, 'apply', job_id, options, action, external=True, **request)
+    action = lambda: summary(store, store.get(job_id))
+    result, code, token = accept_request(store, 'apply', job_id, options, action, external=True, prepare=prepare, **request)
     if token is None:
         if code and not request:
             raise HarnessError(result['reason'], code, job_id)
@@ -2705,16 +2723,15 @@ def apply_job(store, job_id, reviewed_hash, verification, *, partial=False, rema
 
 def recover_apply(store, job_id, direction, **request):
     options = dict(direction=direction)
-    def action():
-        job = store.get(job_id)
+    def prepare(job):
         if job['state'] != 'apply_interrupted':
             raise HarnessError('apply_interrupted만 복구 가능', 4, job_id)
         if direction not in ('forward', 'rollback'):
             raise HarnessError('복구 방향 필요', 2, job_id)
         bundle = checked_bundle(job)
         apply_v2.preflight(Path(job['target_dir']), bundle['entries'])
-        return summary(store, job)
-    result, code, token = accept_request(store, 'recover-apply', job_id, options, action, external=True, **request)
+    action = lambda: summary(store, store.get(job_id))
+    result, code, token = accept_request(store, 'recover-apply', job_id, options, action, external=True, prepare=prepare, **request)
     if token is None:
         return result, code
     return execute_apply(store, job_id, token, options, None, request, recovery=True)
@@ -2735,6 +2752,7 @@ def execute_apply(store, job_id, token, options, verification, request, recovery
         result, code = complete_apply(store, job_id, token, {}, code, extra={'reason': str(exc)})
     else:
         fields, code = apply_v2.run(store, job, j, bundle)
+        fields['apply_recovery'] = None
         # Failure of this transaction must retain request/op/journal for recovery.
         # In particular it must not compensate an already checked file.
         result, code = complete_apply(store, job_id, token, fields, code)

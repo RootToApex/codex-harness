@@ -5,6 +5,7 @@ import faulthandler
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import stat
@@ -54,7 +55,7 @@ def command_timeout(limit=4):
     left = _deadline - time.monotonic()
     if left <= 0:
         raise ReconcileBudget('단계 시간 몫 소진')
-    return min(left, limit, 4)
+    return min(left, limit)
 
 
 @contextlib.contextmanager
@@ -347,29 +348,42 @@ def folder_identity(path):
 
 def evidence_first(store, res):
     """Copy only output/receipts, verify content before any resource deletion."""
+    purpose = res['details'].get('purpose', '')
+    is_check_copy = res['kind'] == 'check_copy'
+    if not is_check_copy and not re.fullmatch(r'check-[0-9]+', purpose):
+        return
     source = Path(res['identity']['path'])
     raw = Path(store.run(res['owner_run'])['artifact_dir'])
     pairs=[]
     if source.exists():
-        if res['kind']=='check_copy':
+        if is_check_copy:
             receipt_root=source/'.harness-tmp'
             if receipt_root.is_dir() and not receipt_root.is_symlink():
                 for f in receipt_root.iterdir():
                     if f.is_file() and not f.is_symlink():
                         pairs.append((f,raw/('receipt-'+res['id']+'-'+f.name)))
         else:
-            for f in source.iterdir():
-                if f.name.endswith(('.stdout','.stderr')) and f.is_file() and not f.is_symlink():
+            for suffix in ('.stdout', '.stderr', '.diagnostic.stdout', '.diagnostic.stderr'):
+                f = source / (purpose + suffix)
+                if f.is_file() and not f.is_symlink():
                     pairs.append((f,raw/f.name))
+    preserved = {}
     for src,dest in pairs:
         command_timeout()
-        expected=h.digest(src.read_bytes())
-        if not dest.exists() or h.digest(dest.read_bytes())!=expected:
-            h.shutil.copyfile(src,dest)
-        if h.digest(dest.read_bytes())!=expected:
+        data = src.read_bytes()
+        expected = h.digest(data)
+        if os.path.lexists(dest):
+            if dest.is_file() and not dest.is_symlink() and h.digest(dest.read_bytes()) == expected:
+                preserved[dest.name] = expected
+                continue
+            dest = raw / ('evidence-' + res['id']) / dest.name
+            dest.parent.mkdir(exist_ok=True)
+        h.atomic_bytes(dest, data)
+        if h.digest(dest.read_bytes()) != expected:
             raise OSError('검사 출력 보존 지문 불일치')
+        preserved[dest.relative_to(raw).as_posix()] = expected
     manifest = raw / ('evidence-'+res['id']+'.json')
-    h.save_json(manifest,{dst.name:h.digest(dst.read_bytes()) for _,dst in pairs})
+    h.save_json(manifest, preserved)
 
 
 def run_finished(store, res):
@@ -564,22 +578,25 @@ def reconcile_running(store, job_id, deadline):
 
 def reconcile_queued(store, job_id, deadline):
     with h.file_lock(store.root/'dispatch.lock',blocking=False) as locked:
-        if not locked:
-            raise ReconcileBudget('접수 중; 다음 주기')
-        job=store.get(job_id)
-        if job['state']!='queued' or h.same_process(job.get('supervisor')):
-            return
-        if foreign_run(store, job['latest_run_id']):
-            return
-        if h.launched_pid(h.supervisor_label(job)):
-            return  # submit succeeded but self-publication has not finished
-        # A former queued supervisor may have left descendants as it died.
-        if not reap_run(store,job['latest_run_id'],deadline):
-            return
-        try:
-            h.spawn_supervisor(store,job)
-        except (OSError,h.HarnessError,h.subprocess.SubprocessError) as exc:
-            supervisor_failed(store,job,str(exc))
+        if locked:
+            restart_queued(store, job_id, deadline)
+
+
+def restart_queued(store, job_id, deadline):
+    job=store.get(job_id)
+    if job['state']!='queued' or h.same_process(job.get('supervisor')):
+        return
+    if foreign_run(store, job['latest_run_id']):
+        return
+    if h.launched_pid(h.supervisor_label(job)):
+        return  # submit succeeded but self-publication has not finished
+    # A former queued supervisor may have left descendants as it died.
+    if not reap_run(store,job['latest_run_id'],deadline):
+        return
+    try:
+        h.spawn_supervisor(store,job)
+    except (OSError,h.HarnessError,h.subprocess.SubprocessError) as exc:
+        supervisor_failed(store,job,str(exc))
 
 
 def reconcile_resource(store, rid, deadline):
@@ -750,11 +767,15 @@ def reconcile_registration(store, label, owner):
 def reconcile_stage(store, stage, deadline):
     if stage == 4:
         retention.check_deadline(deadline)
-    if stage in (1,2):
-        state='running' if stage==1 else 'queued'
-        items=[r[0] for r in store.db.execute('SELECT job_id FROM jobs WHERE state=?',(state,))]
-        fn=reconcile_running if stage==1 else reconcile_queued
-        return reconcile_items(store,stage,items,lambda key,end:fn(store,key,end),deadline)
+    if stage == 1:
+        items = [r[0] for r in store.db.execute("SELECT job_id FROM jobs WHERE state='running'")]
+        return reconcile_items(store, stage, items, lambda key, end: reconcile_running(store, key, end), deadline)
+    if stage == 2:
+        with h.file_lock(store.root / 'dispatch.lock', blocking=False) as locked:
+            if not locked:
+                return []
+            items = [r[0] for r in store.db.execute("SELECT job_id FROM jobs WHERE state='queued'")]
+            return reconcile_items(store, stage, items, lambda key, end: restart_queued(store, key, end), deadline)
     if stage in (3,4):
         query="state='planned'" if stage==3 else "state IN ('live','error','retained_for_resume')"
         items=[r[0] for r in store.db.execute('SELECT id FROM resources WHERE '+query)]
@@ -790,6 +811,8 @@ def reconcile_stage(store, stage, deadline):
         items=[r[0] for r in store.db.execute("SELECT DISTINCT job_id FROM apply_attempts WHERE stage!='finished'")]
         return reconcile_items(store,stage,items,lambda key,end:h.apply_v2.reconcile_job(store,key),deadline)
     if stage==7:
+        with store.transaction():
+            store.db.execute("DELETE FROM reconcile_failures WHERE stage=7 AND item!='snapshots'")
         return reconcile_items(store,stage,['snapshots'],lambda key,end:h.lc.write_snapshots(store.root),deadline)
     return h.remote.reconcile(store,deadline)
 
@@ -806,7 +829,6 @@ def _reconcile(store):
         old_handler=signal.getsignal(signal.SIGALRM)
         def timeout(*_): raise ReconcileBudget('정리기 시간 상한')
         signal.signal(signal.SIGALRM,timeout)
-        signal.alarm(50)
         overall=time.monotonic()+50
         store.reconciling=True
         store.reaped_cycle={}
@@ -828,7 +850,6 @@ def _reconcile(store):
                 finally:
                     signal.setitimer(signal.ITIMER_REAL,0)
         finally:
-            signal.alarm(0)
             signal.signal(signal.SIGALRM,old_handler)
             store.reconciling=False
             store.db.execute('PRAGMA busy_timeout=%d'%previous_timeout)

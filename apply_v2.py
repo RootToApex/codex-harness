@@ -61,6 +61,8 @@ def preflight(root, entries):
     paths = {e['path'] for e in entries}
     for e in entries:
         rel = h.relative_path(e['path'])
+        if '.harness-held' in Path(rel).parts:
+            raise h.HarnessError('적용 보존 경로 변경 거부: ' + rel, 4)
         if any(str(p) in paths for p in Path(rel).parents if str(p) != '.'):
             raise h.HarnessError('구조 변경 미지원: ' + rel, 2)
         for value in (e['before'], e['after']):
@@ -295,7 +297,7 @@ def run_file(store, j, f, e):
     if f['phase'] == 'prepare':
         parents(j, target); parents(j, f['held'])
         if dest is not None and not f.get('source'):
-            source = (str(Path(target).with_name('.harness-apply-'+uuid.uuid4().hex)) if forward else f['held'])
+            source = (str(Path(f['held']).with_name('.harness-apply-'+uuid.uuid4().hex)) if forward else f['held'])
             f['source'] = source
             f['candidate'] = old_before(store, j, f) if not forward else None
             save(j)
@@ -310,7 +312,7 @@ def run_file(store, j, f, e):
                 # A crash after creating a private file but before recording its
                 # inode leaves evidence. Do not infer ownership from its contents.
                 if os.path.lexists(f['source']):
-                    f['source'] = str(Path(f['source']).with_name('.harness-apply-'+uuid.uuid4().hex))
+                    f['source'] = str(Path(f['held']).with_name('.harness-apply-'+uuid.uuid4().hex))
                     save(j)
                 f['source_inode'] = write_source(f['source'], value)
             save(j)
@@ -430,9 +432,28 @@ def reconcile_job(store, job_id):
         h.complete_apply(store, job_id, token, {}, 0, extra=dict(interrupted=True, started=False))
         return
     job = store.get(job_id)
-    j = h.read_json(row[4]); bundle = h.checked_bundle(job)
-    if j['bundle_hash'] != job['change_hash']:
-        raise h.HarnessError('복구 변경 묶음 지문 불일치', 4, job_id)
-    fields, code = run(store, job, j, bundle)
+    try:
+        j = h.read_json(row[4]); bundle = h.checked_bundle(job)
+        if j['bundle_hash'] != job['change_hash']:
+            raise h.HarnessError('복구 변경 묶음 지문 불일치', 4, job_id)
+        fields, code = run(store, job, j, bundle)
+    except (OSError, ValueError, KeyError, TypeError, h.HarnessError) as exc:
+        with store.transaction():
+            if not store.db.execute('SELECT 1 FROM ops WHERE op_id=?', (token['op_id'],)).fetchone():
+                return
+            previous = store.get(job_id).get('apply_recovery') or {}
+            failures = previous['failures'] + 1 if previous.get('attempt') == token['attempt_id'] else 1
+            recovery = dict(attempt=token['attempt_id'], failures=failures,
+                            error=str(exc)[:1000], journal_path=row[4])
+            if failures >= 3:
+                # Keep the journal and held files. Only release the failed attempt's fence.
+                h.complete_apply(store, job_id, token,
+                                 dict(state='apply_interrupted', reason='자동 복구 실패: ' + recovery['error'],
+                                      apply_recovery=recovery), 4,
+                                 extra=dict(interrupted=True, job_state='apply_interrupted'))
+                return
+            store.patch(job_id, apply_recovery=recovery)
+        raise
+    fields['apply_recovery'] = None
     h.complete_apply(store, job_id, token, fields, code,
                      extra=dict(interrupted=True, job_state=fields['state']))

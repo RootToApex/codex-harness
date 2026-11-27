@@ -207,7 +207,7 @@ class ReconcileTests(unittest.TestCase):
             result = h.reconcile(self.store)
         self.assertEqual(result['visited'], list(range(1,9)))
         self.assertEqual([c.args[1] for c in stage.call_args_list], list(range(1,9)))
-        alarm.assert_any_call(50); alarm.assert_any_call(0)
+        alarm.assert_not_called()
         with h.file_lock(self.store.root/'reconcile.lock'):
             with mock.patch.object(h, 'reconcile_stage') as stage:
                 self.assertTrue(h.reconcile(self.store)['busy'])
@@ -386,7 +386,7 @@ class ReconcileTests(unittest.TestCase):
         tmp=h.allocate_run_tmp(self.store,job,self.store.run(job['latest_run_id']),'check-0')
         (tmp/'check-0.stdout').write_text('durable evidence')
         rid=self.store.db.execute("SELECT id FROM resources WHERE kind='temporary'").fetchone()[0]
-        with mock.patch.object(h.shutil,'copyfile',side_effect=OSError('copy failed')):
+        with mock.patch.object(h,'atomic_bytes',side_effect=OSError('copy failed')):
             with self.assertRaises(OSError):
                 h.reconcile_resource(self.store,rid,time.monotonic()+4)
         self.assertTrue(tmp.exists())
@@ -394,6 +394,39 @@ class ReconcileTests(unittest.TestCase):
         raw=Path(self.store.run(job['latest_run_id'])['artifact_dir'])
         self.assertEqual((raw/'check-0.stdout').read_text(),'durable evidence')
         self.assertFalse(tmp.exists()); self.assertTrue(raw.exists())
+
+    def test_worker_temp_cannot_replace_check_output(self):
+        job = self.job()
+        run = self.store.run(job['latest_run_id'])
+        raw = Path(run['artifact_dir'])
+        check = raw / 'check-0.stdout'
+        check.write_text('original')
+        h.write_manifest(raw, run)
+        temp = h.allocate_run_tmp(self.store, job, run, 'worker')
+        (temp / check.name).write_text('worker file')
+        (temp / 'check-1.stdout').write_text('worker file without a collision')
+        rid = self.store.run(run['run_id'])['temporary_dirs'][-1]['resource_id']
+        h.reconcile_resource(self.store, rid, time.monotonic() + 4)
+        self.assertEqual(check.read_text(), 'original')
+        self.assertFalse((raw / 'check-1.stdout').exists())
+        self.assertFalse(temp.exists())
+        h.verify_manifest(raw)
+
+    def test_check_temp_recovers_only_its_outputs_and_preserves_raw_collision(self):
+        job = self.job()
+        run = self.store.run(job['latest_run_id'])
+        raw = Path(run['artifact_dir'])
+        (raw / 'check-0.stdout').write_text('original')
+        temp = h.allocate_run_tmp(self.store, job, run, 'check-0')
+        for name in ('check-0.stdout', 'check-0.diagnostic.stderr', 'check-1.stdout', 'other.stderr'):
+            (temp / name).write_text(name)
+        rid = self.store.run(run['run_id'])['temporary_dirs'][-1]['resource_id']
+        h.reconcile_resource(self.store, rid, time.monotonic() + 4)
+        self.assertEqual((raw / 'check-0.stdout').read_text(), 'original')
+        self.assertEqual((raw / ('evidence-' + rid) / 'check-0.stdout').read_text(), 'check-0.stdout')
+        self.assertEqual((raw / 'check-0.diagnostic.stderr').read_text(), 'check-0.diagnostic.stderr')
+        self.assertFalse((raw / 'check-1.stdout').exists())
+        self.assertFalse((raw / 'other.stderr').exists())
 
     def test_reboot_coalition_never_signals(self):
         import coalition

@@ -86,7 +86,7 @@ def alive(identity, probe=None):
     if not identity:
         return False
     try:
-        if identity.get('host') != socket.gethostname() or identity.get('boot') != boot_id():
+        if identity.get('boot') != boot_id():
             return False
         return (probe or process_start)(identity['pid']) == identity['start']
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -112,8 +112,12 @@ def caller(env=None):
 
 def register(db, who, event_ts, hook=False):
     """Caller owns the short write transaction; commands insert only if absent."""
-    row = db.execute('SELECT session_id,cwd,event_ts FROM instances WHERE instance=?',
-                     (who['instance'],)).fetchone()
+    # Reuse the stored instance key after a hostname change, including for old waiters.
+    row = db.execute('SELECT session_id,cwd,event_ts,instance FROM instances '
+                     'WHERE boot=? AND pid=? AND start=? ORDER BY generation DESC LIMIT 1',
+                     (who['boot'], who['pid'], who['start'])).fetchone()
+    if row:
+        who = dict(who, instance=row[3])
     if row and not hook:
         if row[0] != who['session_id']:
             raise ValueError('이 명령은 옛 세션에서 실행됨')
@@ -133,7 +137,10 @@ def register(db, who, event_ts, hook=False):
 
 def instances(db):
     fields = ('instance','host','boot','pid','start','session_id','cwd','event_ts','generation')
-    return [dict(zip(fields, row)) for row in db.execute('SELECT * FROM instances')]
+    current = {}
+    for row in db.execute('SELECT * FROM instances ORDER BY generation'):
+        current[row[2:5]] = dict(zip(fields, row))
+    return list(current.values())
 
 
 probe_deadline = None
@@ -204,19 +211,26 @@ def read_view(db):
         jobs = read_jobs(db)
         registered = instances(db)
         ops = [(j, json.loads(p) if p else None) for j, p in db.execute('SELECT job_id,process FROM ops')]
-        waiters = [dict(zip(('session_id','instance','process'), (s, i, json.loads(p))))
-                   for s, i, p in db.execute('SELECT session_id,instance,process FROM waiters')]
+        waiters = [dict(job_id=j, session_id=s, instance=i, process=json.loads(p))
+                   for j, s, i, p in db.execute('SELECT job_id,session_id,instance,process FROM waiters')]
         return dict(generation=generation, instance_generation=instance_generation, jobs=jobs, instances=registered, ops=ops, waiters=waiters)
     finally:
         db.execute('ROLLBACK')
 
 
 def obligation_item(job, category):
-    return dict(job_id=job['job_id'], title=job.get('instruction', {}).get('title', ''),
+    item = dict(job_id=job['job_id'], title=job.get('instruction', {}).get('title', ''),
                 state=job['state'], responsible=job.get('responsible', {}), category=category,
                 adopted_from=job.get('adopted_from'), host=job.get('host'),
                 remote_request=job.get('_remote_table')=='remote_requests',
                 remote_error=job.get('remote_error'), last_checked=job.get('last_checked'))
+    note = item['responsible'].get('note') or job.get('note')
+    if isinstance(note, str) and note:
+        item['handoff_note'] = note
+    recovery = job.get('apply_recovery') or (job.get('remote_result') or {}).get('apply_recovery')
+    if recovery:
+        item['apply_recovery'] = recovery
+    return item
 
 
 def obligations(view, sid, roots, projects=None):
@@ -566,8 +580,13 @@ def describe(items, markers=None):
         if item.get('remote_error'):
             commands += ' 원격 미확인(%s)' % item.get('last_checked')
         flag = ' 처분 기록 불가' if markers.get(item['job_id'], {}).get('count', 0) >= 3 else ''
+        recovery = item.get('apply_recovery')
+        if recovery:
+            flag += ' 자동 복구 실패 %d회' % recovery['failures']
+        note = item.get('handoff_note')
         # IDs and actionable commands survive arbitrarily long titles.
-        line = '%s %s %s%s %s %s' % (item['job_id'], item['state'], item['category'], flag, commands, item['title'][:12])
+        line = '%s %s %s%s %s %s' % (item['job_id'], item['state'], item['category'], flag, commands,
+                                      '넘긴 사유: ' + note if note else item['title'][:12])
         lines.append(''.join(c if c.isprintable() else ' ' for c in line)[:120])
     lines.append('전체: harness.py obligations')
     return '\n'.join(lines)
@@ -603,7 +622,8 @@ def stop(root, sid):
     active_ops.update('request:'+process['request_id'] for _,process in view['ops']
                       if process and process.get('kind')=='remote')
     current_instances = {i['instance'] for i in view['instances'] if i['session_id'] == sid and alive(i)}
-    waiting = any(w['session_id'] == sid and w['instance'] in current_instances and alive(w['process']) for w in view['waiters'])
+    waiting = {w['job_id'] for w in view['waiters']
+               if w['session_id'] == sid and w['instance'] in current_instances and alive(w['process'])}
     blocked, failed = [], []
     for item in value['obligations']:
         if item['responsible'].get('kind') != 'session' or item['responsible'].get('id') != sid:
@@ -612,7 +632,7 @@ def stop(root, sid):
             continue
         if markers.get(item['job_id'], {}).get('count', 0) >= 3:
             failed.append(item)
-        elif item['state'] not in ('running', 'queued') or not waiting:
+        elif item['state'] not in ('running', 'queued') or item['job_id'] not in waiting:
             blocked.append(item)
     result = {}
     if blocked:
@@ -732,6 +752,7 @@ def hook_main(event):
                     previous = path.read_text()
                 except (OSError, ValueError):
                     previous = None
+                # SessionStart presents the initial list. Later prompts repeat it only on change or warning.
                 if event == 'UserPromptSubmit' and not warning and not value.get('warning') and previous == fingerprint:
                     result = {}
                 else:
@@ -750,8 +771,21 @@ def hook_main(event):
         result = {'systemMessage': message}
         if event != 'Stop':
             result = {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': message}}
-    except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, NameError, sqlite3.Error) as exc:
         result = {'systemMessage': '하네스 의무 확인 불가: ' + str(exc)[:1000]}
+        if event == 'Stop' and sid and isinstance(exc, (AttributeError, TypeError, NameError)):
+            try:
+                path = root / 'stop-hook-errors' / (sid + '.json')
+                path.parent.mkdir(exist_ok=True)
+                temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+                try:
+                    temp.write_text(json.dumps(dict(type=type(exc).__name__, error=str(exc)[:1000], at=time.time()),
+                                               ensure_ascii=False))
+                    os.replace(temp, path)
+                finally:
+                    temp.unlink(missing_ok=True)
+            except (OSError, HookDeadline):
+                pass
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old_handler)
