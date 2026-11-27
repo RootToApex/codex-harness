@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.codex-harness.reconcile</string>
+  <key>ProgramArguments</key><array><string>__PYTHON__</string><string>__HARNESS__</string><string>reconcile</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>60</integer>
+  <key>EnvironmentVariables</key><dict>
+    <key>HARNESS_STATE_DIR</key><string>__STATE__</string>
+    <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
+  </dict>
+</dict></plist>
