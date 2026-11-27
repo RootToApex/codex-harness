@@ -13,13 +13,16 @@ import harness as h
 from tests.test_lifecycle_v2 import report
 
 
-class SurveyTests(unittest.TestCase):
+class SurveyFixture(unittest.TestCase):
+    def temporary_directory(self):
+        scratch = Path(__file__).resolve().parents[1] / '.harness-tmp'
+        scratch.mkdir(exist_ok=True)
+        return tempfile.TemporaryDirectory(dir=scratch)
+
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
-        scratch = Path(__file__).resolve().parents[1] / '.harness-tmp'
-        scratch.mkdir(exist_ok=True)
-        self.base = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=scratch)))
+        self.base = Path(stack.enter_context(self.temporary_directory()))
         stack.enter_context(mock.patch.dict(os.environ, HARNESS_STATE_DIR=str(self.base / 'state'),
                                             HARNESS_WORKER_HOME=str(self.base / 'worker'),
                                             CLAUDE_CODE_SESSION_ID='survey', CLAUDE_PID=str(os.getpid())))
@@ -53,6 +56,225 @@ class SurveyTests(unittest.TestCase):
         h.preserve(self.store, self.store.get(self.job_id), self.run_record)
         return self.store.get(self.job_id)
 
+
+class SurveyViewsTests(SurveyFixture):
+    def temporary_directory(self):
+        return tempfile.TemporaryDirectory(prefix='harness-views-', dir=Path(tempfile.gettempdir()).resolve())
+
+    def test_materialize_matches_apply_for_both_transports(self):
+        from tests.test_apply_v2 import entry
+
+        entries = [dict(path='modify', before=entry('old'), after=entry('new', 0o755)),
+                   dict(path='mode', before=entry('same'), after=entry('same', 0o701)),
+                   dict(path='delete', before=entry('remove'), after=None),
+                   dict(path='nested/add', before=None, after=entry('add', 0o750))]
+        for transport in ('exec', 'app-server'):
+            with self.subTest(transport=transport):
+                if transport == 'app-server':
+                    h.app_transport.create_ledger(self.store)
+                target = self.base / transport
+                target.mkdir()
+                for change in entries:
+                    if change['before']:
+                        h.restore_entry(target, change['path'], change['before'])
+                h.restore_entry(target, 'keep', entry('unchanged', 0o640))
+                bundle = dict(job_id=self.job_id, entries=entries, violations=[])
+                bundle_path = self.raw / 'changes.json'
+                h.save_json(bundle_path, bundle)
+                change_hash = h.digest(h.canonical(bundle))
+                job = self.store.patch(self.job_id, state='review_ready', target_dir=str(target),
+                                       target_identity=h.directory_identity(target), change_hash=change_hash,
+                                       reviewed_hash=change_hash, bundle_path=str(bundle_path),
+                                       preservation={'ok': True}, scope_check={'ok': True},
+                                       instruction=dict(self.job['instruction'], transport=transport))
+                dest = self.base / ('copy-' + transport)
+                result, code = self.feature_cli('materialize', '--dest', str(dest), '--change-hash', change_hash)
+                self.assertEqual((code, result['change_hash'], result['file_count']), (0, change_hash, 4))
+                self.assertEqual(job, self.store.get(self.job_id))
+                result, code = h.apply_job(self.store, self.job_id, change_hash, None,
+                                           request_id='apply-' + transport, expect_revision=job['revision'])
+                self.assertEqual((code, result['state']), (0, 'applied'))
+                self.assertEqual(h.snapshot(dest), h.snapshot(target))
+
+    def feature_cli(self, command, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = h.main([command, self.job_id, *args])
+        return json.loads(out.getvalue()), code
+
+    def test_materialize_refuses_drift_and_existing_or_protected_paths(self):
+        from tests.test_apply_v2 import entry
+
+        target = self.work
+        (target / 'changed').write_text('edited outside the harness')
+        (target / 'added').write_text('created outside the harness')
+        changes = [dict(path='removed', before=entry('old'), after=None),
+                   dict(path='changed', before=entry('old'), after=entry('new', 0o751)),
+                   dict(path='added', before=None, after=entry('add'))]
+        bundle = dict(job_id=self.job_id, entries=changes, violations=[])
+        bundle_path = self.raw / 'changes.json'
+        h.save_json(bundle_path, bundle)
+        self.store.patch(self.job_id, target_identity=h.directory_identity(target),
+                         change_hash=h.digest(h.canonical(bundle)), bundle_path=str(bundle_path),
+                         preservation={'ok': True}, scope_check={'ok': True})
+        dest = self.base / 'preview'
+        result, code = self.feature_cli('materialize', '--dest', str(dest))
+        self.assertEqual((code, result['drift_paths']), (4, ['added', 'changed', 'removed']))
+        self.assertFalse(dest.exists())
+        self.assertEqual(self.feature_cli('materialize', '--dest', str(dest), '--change-hash', 'old')[1], 4)
+        (self.base / 'target-alias').symlink_to(target, target_is_directory=True)
+        for unsafe in (self.base, target / 'preview', self.store.root / 'preview',
+                       self.base / 'target-alias' / 'preview'):
+            self.assertEqual(self.feature_cli('materialize', '--dest', str(unsafe), '--allow-drift')[1], 4)
+        result, code = self.feature_cli('materialize', '--dest', str(dest), '--allow-drift')
+        self.assertEqual((code, result['file_count'], result['changed_file_count']), (0, 2, 3))
+        self.assertEqual(h.snapshot(dest), {'changed': entry('new', 0o751), 'added': entry('add')})
+        self.assertEqual((target / 'changed').read_text(), 'edited outside the harness')
+
+    def test_read_exclude_snapshot_config_prompt_and_status(self):
+        (self.work / 'cache').mkdir()
+        (self.work / 'cache' / 'hidden').write_text('excluded content')
+        (self.work / 'cached').write_text('kept')
+        config = self.work / '.codex' / 'config.toml'
+        config.parent.mkdir()
+        config.write_text('excluded config')
+        exclude = ['cache', '.codex/config.toml']
+        config_paths = h.config_paths
+
+        def fixture_configs(target, exclude):
+            return [p for p in config_paths(target, exclude) if self.base in p.parents]
+
+        for transport in ('exec', 'app-server'):
+            with self.subTest(transport=transport), \
+                    mock.patch.object(h, 'config_paths', side_effect=fixture_configs), \
+                    mock.patch.object(h, 'configured_command', return_value=['fixture']):
+                if transport == 'app-server':
+                    h.app_transport.create_ledger(self.store)
+                instruction = dict(self.job['instruction'], transport=transport, read_scope=['.'],
+                                   read_exclude=exclude, write_scope=['out'], target_dir=str(self.work))
+                job = self.store.patch(self.job_id, instruction=instruction)
+                self.assertEqual(list(h.source_snapshot(self.work, instruction)), ['cached'])
+                policy = h.policy_fingerprint(self.store, job, app_home={})
+                config.write_text(transport)
+                self.assertEqual(h.policy_fingerprint(self.store, job, app_home={}), policy)
+                legacy = dict(instruction)
+                del legacy['read_exclude']
+                self.assertNotEqual(h.resume_instruction_hash(instruction), h.resume_instruction_hash(legacy))
+                old = h.policy_fingerprint(self.store, dict(job, instruction=legacy), app_home={})
+                empty = dict(job, instruction=dict(legacy, read_exclude=[]))
+                self.assertEqual(h.policy_fingerprint(self.store, empty, app_home={}), old)
+                self.assertEqual(h.summary(self.store, job)['read_exclude'], exclude)
+                prompt = h.worker_prompt('{}', outputs=self.raw, read_exclude=exclude)
+                self.assertIn('read_exclude 경로: ["cache", ".codex/config.toml"]', prompt)
+                self.assertNotIn('excluded content', prompt)
+
+        job = self.store.patch(self.job_id, supervisor=None, target_identity=h.directory_identity(self.work))
+        prepare_parents = h.prepare_write_parents
+
+        def mutate_excluded(work, instruction):
+            prepare_parents(work, instruction)
+            (self.work / 'cache' / 'hidden').write_text('new excluded content')
+            config.write_text('new excluded config')
+
+        with mock.patch.object(h, 'git', return_value=mock.Mock(returncode=1)), \
+                mock.patch.object(h, 'prepare_write_parents', side_effect=mutate_excluded):
+            h.prepare(self.store, job)
+        prepared = self.store.get(self.job_id)
+        self.assertEqual(list(h.snapshot(prepared['work_dir'])), ['cached'])
+        self.assertEqual(list(h.read_json(prepared['baseline_path'])), ['cached'])
+
+    def test_read_exclude_start_rejects_overlapping_paths_and_globs(self):
+        instruction = h.read_json(h.ROOT / 'examples' / 'instruction-edit.json')
+        instruction.update(target_dir=str(self.work), read_scope=['.'], write_scope=['out/file'])
+        path = self.base / 'instruction.json'
+        for excluded in ('out', 'out/file', 'out/file/child', 'out/*', '../escape'):
+            with self.subTest(excluded=excluded), mock.patch.object(h, 'check_worker_home'):
+                h.save_json(path, dict(instruction, read_exclude=[excluded]))
+                result, code = h.start(self.store, path, request_id='excluded-' + excluded)
+                self.assertEqual(code, 2)
+                self.assertIn('read_exclude', result['reason'])
+        h.save_json(path, dict(instruction, read_exclude=['archive/file']))
+        self.assertEqual(h.instruction(path)['read_exclude'], ['archive/file'])
+
+    def test_prepare_reports_only_five_safe_changes_and_ignores_excluded_drift(self):
+        target = self.work
+        cache = target / 'cache'
+        cache.mkdir()
+        (cache / 'index').write_text('before')
+        paths = ['a', 'b', 'c', 'd', 'e', 'f']
+        for name in paths:
+            (target / name).write_text('before')
+        (target / 'credentials-fixture').touch()
+        ins = dict(self.job['instruction'], target_dir=str(target), read_scope=['.'],
+                   write_scope=['out'], read_exclude=['cache'])
+        job = self.store.patch(self.job_id, instruction=ins, supervisor=None,
+                               target_identity=h.directory_identity(target))
+        prepare_parents = h.prepare_write_parents
+
+        def mutate(work, instruction):
+            prepare_parents(work, instruction)
+            self.assertFalse((work / 'cache').exists())
+            for name in paths:
+                (target / name).write_text('private body')
+            (target / '.env.fixture').touch()
+            (target / 'credentials-fixture').unlink()
+            (cache / 'index').write_text('ignored drift')
+
+        with mock.patch.object(h, 'check_worker_home'), \
+                mock.patch.object(h, 'accepted_policy', return_value=True), \
+                mock.patch.object(h, 'policy_fingerprint', return_value='fixture'), \
+                mock.patch.object(h, 'git', return_value=mock.Mock(returncode=1)), \
+                mock.patch.object(h, 'prepare_write_parents', side_effect=mutate):
+            h.execute(self.store, job)
+        with mock.patch.object(h, 'unavailable_tmp_slots', return_value=[]):
+            result, code = self.feature_cli('status')
+        self.assertEqual((code, result['state'], result['changed_paths']), (0, 'failed', paths[:5]))
+        self.assertIn('read_exclude', result['reason'])
+        self.assertNotIn('.env.fixture', json.dumps(result))
+        self.assertNotIn('credentials-fixture', json.dumps(result))
+        self.assertNotIn('private body', result['reason'])
+        self.assertNotIn('cache', result['reason'])
+
+    def test_progress_phases_deadlines_and_bounded_legacy_log(self):
+        run_id = self.run_record['run_id']
+        stdout = self.raw / 'stdout.jsonl'
+        event = b'{"type":"item.completed","item":{"type":"command_execution","command":"private"}}\n'
+        message = b'{"type":"item.completed","item":{"type":"agent_message","text":"private"}}\n'
+        with mock.patch.object(h.time, 'time', return_value=100):
+            for state, phase in (('queued', 'queued'), ('running', 'preparing')):
+                self.store.patch(self.job_id, state=state)
+                self.assertEqual(self.feature_cli('progress')[0]['phase'], phase)
+            stdout.write_bytes(event + message)
+            os.utime(stdout, (95, 95))
+            self.store.patch_run(run_id, worker_started=80, worker_limits={'total': 50, 'idle': 10})
+            job_before = self.store.get(self.job_id)
+            run_before = self.store.run(run_id)
+            value, code = self.feature_cli('progress')
+            self.assertEqual((code, value['phase'], value['completed_tools']), (0, 'running', 1))
+            self.assertEqual((value['last_event_at'], value['seconds_since_event']), (95, 5))
+            self.assertEqual((value['total_remaining_seconds'], value['idle_remaining_seconds']), (30, 5))
+            self.assertNotIn('private', json.dumps(value))
+            self.assertEqual((self.store.get(self.job_id), self.store.run(run_id)), (job_before, run_before))
+            self.store.patch_run(run_id, ended=99)
+            self.assertEqual(self.feature_cli('progress')[0]['phase'], 'preserving')
+            self.store.patch_run(run_id, checking=True, active_check_id='unit')
+            value, _ = self.feature_cli('progress')
+            self.assertEqual((value['phase'], value['check_id']), ('checking', 'unit'))
+            self.store.patch(self.job_id, state='review_ready')
+            value, _ = self.feature_cli('progress')
+            self.assertEqual((value['phase'], value['check_id'], value['total_remaining_seconds']),
+                             ('finished', None, None))
+            self.store.put_run(self.run_record)
+            stdout.write_bytes(event + b' ' * h.PROGRESS_LOG_BYTES + b'\n' + event)
+            value, _ = self.feature_cli('progress')
+            self.assertEqual((value['completed_tools'], value['tool_count_complete']), (1, False))
+            indexed = h.stdout_progress(self.raw, follow=True)
+            self.store.patch_run(run_id, stdout_progress=indexed)
+            value, _ = self.feature_cli('progress')
+            self.assertEqual((value['completed_tools'], value['tool_count_complete']), (2, True))
+
+
+class SurveyTests(SurveyFixture):
     def test_unfinalized_check_is_rejected_in_recovery_and_apply(self):
         self.assertEqual(self.store.run(self.run_record['run_id']).get('check_confirmation_version'), 1)
         self.store.patch(self.job_id, instruction=dict(self.job['instruction'], checks=[self.check]))

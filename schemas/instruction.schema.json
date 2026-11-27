@@ -63,6 +63,14 @@
         "minLength": 1
       }
     },
+    "read_exclude": {
+      "type": "array",
+      "description": "Optional target-relative paths omitted from the workspace copy. No glob or overlap with write_scope.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
     "write_scope": {
       "type": "array",
       "items": {

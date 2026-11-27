@@ -156,6 +156,8 @@ class AppTransportTests(unittest.TestCase):
         self.assertEqual(message, dict(type='item.completed', item=dict(
             id='msg-fixture', type='agent_message', text='가짜 메시지')))
         self.assertEqual(status_line.stdout_info(str(self.raw)), ('fake-thread', 2))
+        progress, code = self.cli('progress', self.job_id)
+        self.assertEqual((code, progress['phase'], progress['completed_tools']), (0, 'finished', 1))
         h.verify_manifest(self.raw)
 
     def events(self):
@@ -299,6 +301,10 @@ class AppTransportTests(unittest.TestCase):
         self.assertEqual(value['result']['delivery'], 'pending')
         self.assertEqual(value['steer_delivery']['state'], 'server_accepted')
         self.assertNotIn(self.payload['note'], json.dumps(value, ensure_ascii=False))
+        progress, code = self.cli('progress', self.job_id)
+        self.assertEqual((code, progress['phase'], progress['completed_tools']), (0, 'finished', 0))
+        self.assertEqual(progress['steer_delivery'], h.summary(self.store, job)['steer_delivery'])
+        self.assertNotIn(self.payload['note'], json.dumps(progress, ensure_ascii=False))
         receipt = h.read_json(self.raw / 'steer.jsonl')
         self.assertEqual(receipt['body'], self.payload)
         self.assertEqual(receipt['state'], 'server_accepted')
