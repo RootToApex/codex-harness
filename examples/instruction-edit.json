@@ -8,6 +8,8 @@
   ],
   "mode": "edit",
   "model": "gpt-6.1-sol",
+  "model_reason": "예시 선택 근거: README 한 파일의 사용 흐름을 수정하고 지정 검사와 문서 검토로 확인한다.",
+  "reasoning_effort": "medium",
   "target_dir": "/absolute/path/to/project",
   "read_scope": [
     "README.md"
@@ -33,14 +35,14 @@
     {
       "id": "readme-review",
       "command": [
-        "python3",
+        "/usr/bin/python3",
         "-c",
         "from pathlib import Path; assert Path(\"README.md\").read_text().strip()"
       ],
       "cwd": ".",
       "expected": "종료 코드 0 및 허브의 문서 내용 검토",
       "required": true,
-      "actor": "hub"
+      "actor": "harness"
     }
   ],
   "report_requirements": [

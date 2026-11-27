@@ -8,6 +8,8 @@
   ],
   "mode": "research",
   "model": "gpt-6.1-sol",
+  "model_reason": "예시 선택 근거: README의 사용 흐름을 읽고 명령과 설명의 일치를 근거로 보고한다.",
+  "reasoning_effort": "medium",
   "target_dir": "/absolute/path/to/project",
   "read_scope": [
     "README.md"
@@ -47,6 +49,6 @@
   "parent_job_id": null,
   "empty_reasons": {
     "related_decisions": "예시: 허브가 실제 검색어와 관련 결정이 없었던 검색 결과를 여기에 기입한다",
-    "write_scope": "조사는 대상 파일을 쓰지 않고 실행기가 지정한 보고 파일만 쓴다"
+    "write_scope": "조사는 대상 파일을 쓰지 않는다. 보고는 마지막 답, 상세는 실행별 산출물 폴더"
   }
 }
