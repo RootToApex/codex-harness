@@ -11,6 +11,7 @@ import base64
 import contextlib
 import ctypes
 import difflib
+import errno
 import fnmatch
 import hashlib
 import json
@@ -2348,13 +2349,30 @@ def _wait_job(store, job_id, timeout=None):
         time.sleep(0.1)
 
 
+def next_job_commands(state):
+    return {
+        'queued': 'wait 또는 cancel --reason',
+        'running': 'wait 또는 cancel --reason',
+        'awaiting_input': 'resume --input <답변 파일 경로> 또는 close --outcome rejected --note',
+        'awaiting_continue': ('resume --input <답변 파일 경로> 또는 부분 채택을 위한 '
+                              'result --reviewed 후 apply --partial --remaining dropped --note 및 --reviewed-hash'),
+        'review_ready': ('apply 또는 close --outcome rejected --note를 사용하세요. '
+                         '변경 묶음이 비어 있으면 close --outcome accepted --note를 사용하세요. '
+                         '더 진행하려면 새 작업 지시서에 parent_job_id를 넣어 start를 실행한 뒤 '
+                         'close --outcome superseded --successor <후속 작업 ID>를 사용하세요'),
+        'failed': 'close --outcome failure_acknowledged --note 또는 cancel --reason',
+        'apply_interrupted': 'recover-apply --resume 또는 recover-apply --rollback',
+    }.get(state, 'result 또는 status로 결과를 확인하세요')
+
+
 def resume_job(store, job_id, input_path, **request):
     admitted = []
     def action():
         check_worker_home()
         job = store.get(job_id)
-        if job['state'] not in RESUMABLE:
-            raise HarnessError('이어서 할 수 없는 상태', 2, job_id)
+        state = job['state']
+        if state not in RESUMABLE:
+            raise HarnessError(f'이어서 할 수 없는 상태({state})입니다. {next_job_commands(state)}.', 2, job_id)
         if not resumable(job):
             job.update(state='failed', reason='thread 또는 작업 폴더·checkpoint 유실')
             store.put(job)
@@ -2371,7 +2389,12 @@ def resume_job(store, job_id, input_path, **request):
             raise HarnessError('재개 권한/설정 계약 변경', 4, job_id)
         if digest(canonical(snapshot(Path(job['work_dir'])))) != job.get('checkpoint_hash'):
             raise HarnessError('재개 작업 폴더가 보존 시점과 다름', 4, job_id)
-        Path(input_path).read_text(encoding='utf-8')
+        try:
+            Path(input_path).read_text(encoding='utf-8')
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG):
+                raise
+            raise HarnessError('--input에는 읽을 수 있는 답변 파일 경로가 필요합니다.', 2, job_id) from exc
         prepare_write_parents(Path(job['work_dir']), job['instruction'])
         result = enqueue(store, job, input_path)
         admitted.append(job)
@@ -2403,16 +2426,24 @@ def dispose_job(store, command, job_id, options, **request):
             outcome = options['outcome']
             allowed = {'accepted': {'review_ready'}, 'rejected': {'review_ready'} | RESUMABLE,
                        'superseded': {'review_ready', 'failed'} | RESUMABLE, 'failure_acknowledged': {'failed'}}
-            if job.get('legacy_suspect') and outcome in ('rejected','superseded'):
-                allowed[outcome] = allowed[outcome] | {'apply_interrupted'}
+            if job.get('legacy_suspect'):
+                allowed['rejected'].add('apply_interrupted')
+                allowed['superseded'].add('apply_interrupted')
             if state not in allowed[outcome]:
-                raise HarnessError('닫을 수 없는 상태', 2, job_id)
+                outcomes = ', '.join(name for name, states in allowed.items() if state in states)
+                hint = f'가능한 --outcome은 {outcomes}입니다. ' if outcomes else ''
+                raise HarnessError(f'닫을 수 없는 상태({state})입니다. {hint}{next_job_commands(state)}.', 2, job_id)
             if outcome == 'accepted' and checked_bundle(job)['entries']:
                 raise HarnessError('변경 묶음이 있는 결과는 apply 필요', 2, job_id)
             if outcome == 'superseded':
-                successor = store.get(options.get('successor'))
+                successor_id = options.get('successor')
+                try:
+                    successor = store.get(successor_id)
+                except HarnessError as exc:
+                    raise HarnessError(f'후속 작업을 찾을 수 없습니다 (ID {successor_id}).', 2, job_id) from exc
                 if successor.get('parent_job_id') != job_id:
-                    raise HarnessError('parent_job_id로 이어진 후속 작업 필요', 2, job_id)
+                    raise HarnessError('parent_job_id로 이어진 후속 작업 필요. '
+                                       f'새 작업 지시서의 parent_job_id에 {job_id}를 넣고 start를 실행하세요.', 2, job_id)
             elif not (options.get('note') or '').strip():
                 raise HarnessError('--note 필요', 2, job_id)
             job.update(state='closed', outcome=outcome, reason=options.get('note') or '후속 작업으로 넘김',
@@ -2678,7 +2709,7 @@ def parse_args(argv):
             direction.add_argument('--rollback', action='store_true')
         elif cmd == 'close':
             a.add_argument('--outcome', required=True, choices=['accepted','rejected','superseded','failure_acknowledged'])
-            a.add_argument('--successor')
+            a.add_argument('--successor', nargs='?', const=False)
             a.add_argument('--note')
         elif cmd == 'handoff':
             a.add_argument('--to', required=True, choices=['owner'])
@@ -2703,8 +2734,12 @@ def parse_args(argv):
         raise HarnessError('--request-id는 빈 문자열일 수 없음', 2)
     if args.command == 'result' and args.reviewed is not None and (not args.request_id or args.expect_revision is None):
         raise HarnessError('result --reviewed는 --request-id --expect-revision 필요', 2)
-    if getattr(args, 'job_id', None) and not re.fullmatch(r'[a-f0-9]{32}', args.job_id):
+    job_id_pattern = r'[a-f0-9]{32}'
+    if getattr(args, 'job_id', None) and not re.fullmatch(job_id_pattern, args.job_id):
         raise HarnessError('없는 ID 또는 잘못된 ID', 2, args.job_id)
+    if args.command == 'close' and (args.successor is False or
+            (args.outcome == 'superseded' and not re.fullmatch(job_id_pattern, args.successor or ''))):
+        raise HarnessError('--successor <후속 작업 ID>가 필요합니다. ID는 소문자 16진수 32자리입니다.', 2, args.job_id)
     return args
 
 

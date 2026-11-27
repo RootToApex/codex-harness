@@ -410,6 +410,70 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(self.db_job(job)['state'], 'applied')
         self.assertEqual(len(self.trace.read_text().splitlines()), 1)
 
+    def test_superseded_close_identifies_successor_and_requires_parent(self):
+        job = self.start()
+        self.assertEqual(self.wait(job)['state'], 'review_ready')
+        missing_id = 'f' * 32
+        missing = self.cli('close', job, '--outcome', 'superseded', '--successor', missing_id, expect=2)
+        self.assertEqual((missing['job_id'], missing['state']), (job, 'review_ready'))
+        self.assertIn('후속 작업', missing['reason'])
+        self.assertIn(missing_id, missing['reason'])
+
+        unlinked = self.start(doc=dict(self.doc, title='연결되지 않은 작업'))
+        self.wait(unlinked)
+        rejected = self.cli('close', job, '--outcome', 'superseded', '--successor', unlinked, expect=2)
+        self.assertIn('새 작업 지시서', rejected['reason'])
+        self.assertIn('parent_job_id', rejected['reason'])
+        linked = self.start(doc=dict(self.doc, title='연결된 후속 작업', parent_job_id=job))
+        self.wait(linked)
+        closed = self.cli('close', job, '--outcome', 'superseded', '--successor', linked)
+        self.assertEqual(closed['state'], 'closed')
+        self.assertEqual(self.db_job(job)['outcome'], 'superseded')
+
+    def test_resume_rejection_suggests_commands_for_review_ready(self):
+        job = self.start()
+        self.assertEqual(self.wait(job)['state'], 'review_ready')
+        answer = self.base / 'answer.txt'
+        answer.write_text('이어서 조사합니다', encoding='utf-8')
+        rejected = self.cli('resume', job, '--input', str(answer), expect=2)
+        for hint in ('review_ready', 'apply', 'close', 'parent_job_id', 'start',
+                     'close --outcome superseded --successor'):
+            self.assertIn(hint, rejected['reason'])
+
+    def test_resume_input_requires_answer_file_path(self):
+        job = self.start('question')
+        self.assertEqual(self.wait(job)['state'], 'awaiting_input')
+        for answer in ('이어서 조사해 주세요', str(self.base), 'x' * 1024):
+            with self.subTest(answer=answer):
+                rejected = self.cli('resume', job, '--input', answer, expect=2)
+                self.assertIn('답변 파일 경로', rejected['reason'])
+                self.assertNotIn('Errno', rejected['reason'])
+                self.assertEqual(self.db_job(job)['state'], 'awaiting_input')
+
+    def test_partial_research_applies_empty_bundle_and_ends(self):
+        self.doc.update(mode='research', write_scope=[])
+        self.doc['empty_reasons']['write_scope'] = '조사 보고만 작성한다'
+        job = self.start('partial')
+        result = self.wait(job)
+        self.assertEqual((result['state'], result['reason']), ('awaiting_continue', 'partial'))
+        bundle = json.loads(Path(result['artifact_paths']['bundle']).read_text())
+        self.assertEqual(bundle['entries'], [])
+        fingerprint = self.review(job)
+        applied = self.cli('apply', job, '--reviewed-hash', fingerprint,
+                           '--partial', '--remaining', 'dropped', '--note', '조사 결과 부분 채택')
+        self.assertEqual(applied['state'], 'applied')
+        self.assertEqual(self.db_job(job)['state'], 'applied')
+        self.assertEqual((self.target / 'doc.txt').read_text(), 'original\n')
+
+    def test_close_rejection_suggests_outcomes_and_partial_apply(self):
+        job = self.start('partial')
+        self.assertEqual(self.wait(job)['state'], 'awaiting_continue')
+        rejected = self.cli('close', job, '--outcome', 'accepted', '--note', '부분 채택', expect=2)
+        for hint in ('awaiting_continue', 'rejected', 'superseded',
+                     'result --reviewed', 'apply --partial --remaining dropped --note'):
+            self.assertIn(hint, rejected['reason'])
+        self.assertEqual(self.db_job(job)['state'], 'awaiting_continue')
+
     def test_resume_reason_matches_report(self):
         for scenario, reason in (('partial', 'partial'), ('partial_blocked', 'partial'),
                                  ('partial_extension', 'partial'), ('partial_question', 'partial'),
