@@ -51,6 +51,39 @@ class UsageReportTests(unittest.TestCase):
         report = self.collect()
         self.assertEqual(report["totals"]["main"], dict(zip(FIELDS, [20, 40, 60, 80])))
 
+    def test_cross_file_duplicate_keeps_first_stream_and_latest_maximum(self):
+        self.write_records("project/a.jsonl", [self.record(requestId="request")])
+        larger = self.record(None, requestId="request", model="larger")
+        larger["message"]["usage"]["output_tokens"] = 120
+        self.write_records("project/b.jsonl", [larger])
+        tied = self.record(timestamp="2026-10-14T14:59:59Z", model="tied")
+        tied["message"]["usage"]["output_tokens"] = 120
+        self.write_records("project/a/subagents/agent.jsonl", [tied])
+        report = self.collect()
+        self.assertEqual(report["totals"]["main"], dict(zip(FIELDS, [10, 20, 30, 120])))
+        self.assertEqual(report["totals"]["subagent"], dict.fromkeys(FIELDS, 0))
+        self.assertEqual(list(report["models"]), ["tied"])
+        self.assertEqual(list(report["daily"]), ["2026-10-14"])
+        self.assertEqual([row["session"] for row in report["top_sessions"]], ["project/a"])
+
+    def test_workflow_subagents_exclude_symlinked_directories(self):
+        self.write_records("project/session/subagents/workflows/wf/agent-one.jsonl", [self.record("one")])
+        source = self.write_records("fixture/agent-two.jsonl", [self.record("two")])
+        link = self.root / "project/session/subagents/workflows/link"
+        link.symlink_to(source.parent.resolve(), target_is_directory=True)
+        report = self.collect()
+        self.assertEqual(report["totals"]["subagent"]["output_tokens"], 40)
+        self.assertIn("project/session", [row["session"] for row in report["top_sessions"]])
+
+    def test_invalid_utf8_skips_only_the_broken_row(self):
+        path = self.write_records("project/session.jsonl", [self.record("first")])
+        with path.open("ab") as stream:
+            stream.write(b'{"type":"assistant","broken":"\xff"}\n')
+            stream.write(json.dumps(self.record("last")).encode("utf-8") + b"\n")
+        report = self.collect()
+        self.assertEqual(report["totals"]["main"]["output_tokens"], 80)
+        self.assertEqual(report["skipped_invalid_records"], 1)
+
     def test_progressive_output_uses_selected_rows_usage_and_date(self):
         records = []
         for output, timestamp in ((5, "2026-10-13T15:00:00Z"),
@@ -90,8 +123,8 @@ class UsageReportTests(unittest.TestCase):
 
     def test_main_workers_models_sessions_and_ratio(self):
         self.write_records("project/session.jsonl", [self.record()])
-        self.write_records("project/session/subagents/agent.jsonl", [self.record(model="worker-model"), self.record(model="worker-model")])
-        self.write_records("project/orphan/subagents/agent.jsonl", [self.record()])
+        self.write_records("project/session/subagents/agent.jsonl", [self.record("worker", model="worker-model"), self.record("worker", model="worker-model")])
+        self.write_records("project/orphan/subagents/agent.jsonl", [self.record("orphan")])
         self.write_records("project/ignored/deeper.jsonl", [self.record()])
         report = self.collect()
         self.assertEqual(report["totals"]["main"]["input_tokens"], 10)

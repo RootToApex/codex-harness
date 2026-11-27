@@ -2,8 +2,8 @@
 """Aggregate Claude Code token usage using only the Python standard library.
 
 The period includes today and the preceding days in KST. IDs are deduplicated
-within each main/subagent JSONL stream, using the usage and timestamp of the
-record with the largest output_tokens (the last record breaks ties).
+across streams and attributed to the first stream seen. Usage and timestamp
+come from the record with the largest output_tokens (the last record breaks ties).
 Records without IDs are counted
 individually. Totals and ratios use an unweighted sum of the four token fields.
 Message content is never included in the returned report or diagnostics.
@@ -53,11 +53,15 @@ def iter_streams(root):
         for main in sorted(project.glob("*.jsonl")):
             if main.is_file() and not main.is_symlink():
                 yield main, "main", project.name + "/" + main.stem
-        for worker in sorted(project.glob("*/subagents/*.jsonl")):
-            if (worker.is_file() and not worker.is_symlink()
-                    and not worker.parent.is_symlink()
-                    and not worker.parent.parent.is_symlink()):
-                yield worker, "subagent", project.name + "/" + worker.parent.parent.name
+        for session in sorted(project.iterdir()):
+            if session.is_symlink() or not session.is_dir():
+                continue
+            subagents = session / "subagents"
+            if subagents.is_symlink() or not subagents.is_dir():
+                continue
+            for worker in sorted(subagents.rglob("*.jsonl")):
+                if not worker.is_symlink() and worker.is_file():
+                    yield worker, "subagent", project.name + "/" + session.name
 
 
 def collect_report(root, days=21, now=None):
@@ -75,15 +79,15 @@ def collect_report(root, days=21, now=None):
     daily, models, sessions = {}, {}, {}
     totals = empty_groups()
     skipped = 0
+    identifiers_to_group = {}
+    groups = {}
+    next_group = 0
 
-    for path, kind, session in iter_streams(root):
-        identifiers_to_group = {}
-        groups = {}
-        next_group = 0
-        with path.open(encoding="utf-8") as source:
+    for stream_number, (path, kind, session) in enumerate(iter_streams(root)):
+        with path.open("rb") as source:
             for line_number, line in enumerate(source):
                 try:
-                    record = json.loads(line)
+                    record = json.loads(line.decode("utf-8"))
                     if not isinstance(record, dict) or record.get("type") != "assistant":
                         continue
                     message = record.get("message")
@@ -101,35 +105,39 @@ def collect_report(root, days=21, now=None):
                     model = message.get("model")
                     if not isinstance(model, str) or not model:
                         model = "unknown"
-                    candidate = (date, model, usage, line_number)
+                    candidate = (date, model, usage, (stream_number, line_number))
                     matching = {identifiers_to_group[key] for key in identifiers
                                 if key in identifiers_to_group}
+                    if matching:
+                        group = min(matching)
+                        origin = groups[group][2]
+                    else:
+                        group = next_group
+                        next_group += 1
+                        origin = (kind, session)
                     # A row can connect a message ID to a request ID previously
                     # seen separately. Merge those groups before choosing usage.
                     keys = set(identifiers)
-                    for group in matching:
-                        previous, previous_keys = groups.pop(group)
+                    for previous_group in matching:
+                        previous, previous_keys, _ = groups.pop(previous_group)
                         keys.update(previous_keys)
                         if (previous[2]["output_tokens"], previous[3]) > (candidate[2]["output_tokens"], candidate[3]):
                             candidate = previous
-                    group = min(matching) if matching else next_group
-                    if not matching:
-                        next_group += 1
-                    groups[group] = (candidate, keys)
+                    groups[group] = (candidate, keys, origin)
                     for key in keys:
                         identifiers_to_group[key] = group
                 except (ValueError, TypeError, OverflowError):
                     # JSON decoder exception text can contain original message text.
                     skipped += 1
 
-        for (date, model, usage, _), _keys in groups.values():
-            if not first_day <= date <= today:
-                continue
-            day_bucket = daily.setdefault(date.isoformat(), empty_groups())
-            model_bucket = models.setdefault(model, empty_groups())
-            session_bucket = sessions.setdefault(session, empty_tokens())
-            for bucket in (day_bucket[kind], model_bucket[kind], session_bucket, totals[kind]):
-                add_tokens(bucket, usage)
+    for (date, model, usage, _), _keys, (kind, session) in groups.values():
+        if not first_day <= date <= today:
+            continue
+        day_bucket = daily.setdefault(date.isoformat(), empty_groups())
+        model_bucket = models.setdefault(model, empty_groups())
+        session_bucket = sessions.setdefault(session, empty_tokens())
+        for bucket in (day_bucket[kind], model_bucket[kind], session_bucket, totals[kind]):
+            add_tokens(bucket, usage)
 
     main_total = sum(totals["main"].values())
     worker_total = sum(totals["subagent"].values())

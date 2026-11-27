@@ -10,6 +10,7 @@ import sys
 import time
 
 TAIL_BYTES = 256 * 1024
+STATE_READ_ERROR = '상태 읽기 실패'
 
 
 def object_json(raw):
@@ -120,20 +121,42 @@ def collect(session_id=None):
         if 'remote_jobs' in tables:
             for raw, in db.execute('SELECT data FROM remote_jobs'):
                 job = object_json(raw)
-                rows.append((job['job_id'],job['state'],raw))
+                job_id, status = job.get('job_id'), job.get('state')
+                if (not isinstance(job_id, str) or not job_id or not isinstance(status, str) or not status
+                        or not isinstance(job.get('responsible', {}), dict)
+                        or not isinstance(job.get('cleanup', {}), dict)):
+                    result['error'] = STATE_READ_ERROR
+                    continue
+                rows.append((job_id, status, raw))
+        if 'remote_requests' in tables:
             for raw, in db.execute('SELECT data FROM remote_requests'):
                 request = object_json(raw)
-                if request['state'] in ('unsent','sent_unconfirmed','withdraw_unconfirmed'):
-                    result['remote_unconfirmed'] += 1
-                    if request['responsible']['kind']=='owner':
-                        result['owner'] += 1
-                        result['orphaned'] += request['responsible'].get('reason')=='orphaned'
-        cleanup_jobs = {row[0] for row in db.execute("SELECT DISTINCT job_id FROM resources WHERE state='error'")}
+                status = request.get('state')
+                if not isinstance(status, str) or not status:
+                    result['error'] = STATE_READ_ERROR
+                    continue
+                if status not in ('unsent', 'sent_unconfirmed', 'withdraw_unconfirmed'):
+                    continue
+                owner = request.get('responsible')
+                if not isinstance(owner, dict) or owner.get('kind') not in ('owner', 'session'):
+                    result['error'] = STATE_READ_ERROR
+                    continue
+                result['remote_unconfirmed'] += 1
+                if owner['kind'] == 'owner':
+                    result['owner'] += 1
+                    result['orphaned'] += owner.get('reason') == 'orphaned'
+        elif 'remote_jobs' in tables:
+            result['error'] = STATE_READ_ERROR
+        cleanup_jobs = set()
+        if 'resources' in tables:
+            cleanup_jobs = {row[0] for row in db.execute("SELECT DISTINCT job_id FROM resources WHERE state='error'")}
+        else:
+            result['error'] = STATE_READ_ERROR
         now = time.time()
         for job_id, status, raw in rows:
             job = object_json(raw)
             if not job:
-                result['error'] = '상태 읽기 실패'
+                result['error'] = STATE_READ_ERROR
                 continue
             if job.get('remote_managed'):
                 continue
@@ -169,7 +192,7 @@ def collect(session_id=None):
                         tokens=token_usage(find_rollout(worker, thread)))
         result['cleanup_failed'] = len(cleanup_jobs)
     except Exception:
-        result['error'] = '상태 읽기 실패'
+        result['error'] = STATE_READ_ERROR
     finally:
         if db is not None:
             db.close()
@@ -218,7 +241,8 @@ def render(result):
         elapsed = max(times) if all(v is not None for v in times) else None
         duration = '?' if elapsed is None else (str(int(elapsed // 60)) + '분' if elapsed >= 60 else str(int(elapsed)) + '초')
         text += ' · ' + duration + ' · 도구 ' + compact(total('tools'))
-        text += ' · ' + compact(total('total_tokens', True))
+        tokens = total('total_tokens', True)
+        text += (' · 스레드 누적 ' if tokens is not None else ' · ') + compact(tokens)
         text += '(새 ' + compact(total('new_tokens', True)) + '·출력 ' + compact(total('output_tokens', True)) + ')'
     if result.get('error'):
         text += ' · ?'

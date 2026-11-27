@@ -84,7 +84,7 @@ class StatusLineTests(unittest.TestCase):
         self.stdout()
         self.rollout()
         output, elapsed = self.cli()
-        self.assertEqual(output, 'Codex 내 ▶1 ⏸1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0 · 4분 · 도구 22 · 1.11M(새 78.74k·출력 17.93k)\n')
+        self.assertEqual(output, 'Codex 내 ▶1 ⏸1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0 · 4분 · 도구 22 · 스레드 누적 1.11M(새 78.74k·출력 17.93k)\n')
         self.assertLessEqual(len(output.rstrip()), 120)
         print('STATUS_LINE_EXAMPLE running=' + repr(output) + ' elapsed_ms=%.2f' % elapsed)
         debug, _ = self.cli('--json')
@@ -100,6 +100,35 @@ class StatusLineTests(unittest.TestCase):
         job = json.loads(output)['jobs'][0]
         self.assertEqual(job['thread_id'], 'thread-123')
         self.assertEqual(job['tokens']['total_tokens'], 1107870)
+
+    def test_resumed_run_labels_thread_cumulative_tokens(self):
+        self.job()
+        self.db.execute('UPDATE runs SET sequence=2').close()
+        self.db.commit()
+        self.stdout()
+        self.rollout()
+        output, _ = self.cli()
+        self.assertIn('스레드 누적 1.11M(새 78.74k·출력 17.93k)', output)
+
+    def test_bad_remote_rows_preserve_local_and_remote_counts(self):
+        self.job(state='queued')
+        self.db.executescript('CREATE TABLE remote_jobs (data TEXT); CREATE TABLE remote_requests (data TEXT);').close()
+        remote = {'job_id': 'r1', 'state': 'queued', 'responsible': {'kind': 'session', 'id': 'test-session'}}
+        bad_job = dict(remote, job_id='bad', cleanup=[])
+        pending = {'state': 'unsent', 'responsible': {'kind': 'owner', 'reason': 'orphaned'}}
+        for table, rows in (('remote_jobs', ('{broken', json.dumps(bad_job), json.dumps(remote))),
+                            ('remote_requests', ('{}', json.dumps(dict(pending, responsible=[])), json.dumps(pending)))):
+            self.db.executemany('INSERT INTO ' + table + ' VALUES (?)', ((row,) for row in rows)).close()
+        self.db.commit()
+        output, _ = self.cli()
+        self.assertEqual(output, 'Codex 내 ⏸2 · 사용자판단 1(고아 1) · 원격미확정 1 · 정리실패 0 · ?\n')
+
+    def test_legacy_database_without_resources_preserves_job_counts(self):
+        self.job(state='queued')
+        self.db.execute('DROP TABLE resources').close()
+        self.db.commit()
+        output, _ = self.cli()
+        self.assertEqual(output, 'Codex 내 ⏸1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0 · ?\n')
 
     def test_missing_rollout(self):
         self.job()
@@ -207,7 +236,7 @@ class StatusLineTests(unittest.TestCase):
         self.rollout('2025/12/31', 1)
         self.rollout()
         output, _ = self.cli()
-        self.assertIn('▶2 ❓1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0 · 10분 · 도구 44 · 2.22M', output)
+        self.assertIn('▶2 ❓1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0 · 10분 · 도구 44 · 스레드 누적 2.22M', output)
 
     def test_rollback_lock_without_wal(self):
         self.db.execute('BEGIN EXCLUSIVE').close()

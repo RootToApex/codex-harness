@@ -7,6 +7,46 @@ import shlex
 import sys
 
 REASON = '기록 직접 조회는 막습니다. brain search 또는 recall 을 쓰거나 일꾼에게 맡기라.'
+RECORD_PATH = r'\.local/state/brain/record\.db'
+RECORD_ARG = re.compile(r'(?:^|/)' + RECORD_PATH + r'(?:$|[?\s/])')
+HISTORY_ARG = re.compile(r'(?:^|/)(?:Documents/handoff|\.claude/projects/[^/]+/memory)(?:/|$)')
+UNPARSED_PATH = re.compile(
+    r'''(?<![^/\s'"=])(?:''' + RECORD_PATH +
+    r'''|Documents/handoff|\.claude/projects/[^/\n]+/memory)(?=$|[/\s'"?;&|()<>`])''')
+SHELL_QUOTED = r"'[^']*'" r'|"(?:\\[\s\S]|[^"\\])*"'
+HEREDOC_TOKENS = re.compile(
+    r'\\[\s\S]|' + SHELL_QUOTED + r'''|(?<![^\s;&|()<>])#[^\n]*|<<<|'''
+    r'''<<(-?)[ \t]*((?:\\[^\n]|''' + SHELL_QUOTED + r'''|[^\\'" \t\r\n;&|()<>])+)|\n''')
+
+
+def without_heredoc_bodies(command):
+    """Skip heredoc lines in delimiter order, leaving shell command lines intact."""
+    delimiters, parts = [], []
+    start = pos = 0
+    while match := HEREDOC_TOKENS.search(command, pos):
+        pos = match.end()
+        if match[2] is not None:
+            delimiters.append((shlex.split(match[2])[0], bool(match[1])))
+        elif match[0].startswith('#'):
+            parts.append(command[start:match.start()])
+            start = pos  # Keep the newline that shlex would consume with the comment.
+        elif match[0] == '\n' and delimiters:
+            header_end = pos
+            for delimiter, strip_tabs in delimiters:
+                while pos < len(command):
+                    end = command.find('\n', pos)
+                    if end < 0:
+                        end = len(command)
+                    line = command[pos:end]
+                    pos = end + 1
+                    if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+                        break
+                else:
+                    return ''.join(parts) + command[start:]
+            parts.append(command[start:header_end])
+            start = pos
+            delimiters.clear()
+    return ''.join(parts) + command[start:]
 
 
 def substitutions(command):
@@ -48,21 +88,21 @@ def segment_blocked(tokens):
         for i, arg in enumerate(args[:-1]):
             if arg.startswith('-') and 'c' in arg:
                 return blocked(args[i + 1])
-    if executable in ('brain', 'recall', 'rec', 'brain-rec'):
-        return False
-    paths = [arg.replace('${HOME}', '~').replace('$HOME', '~') for arg in args]
     if executable == 'sqlite3':
-        return any(re.search(r'(?:^|/)\.local/state/brain/record\.db(?:$|[?\s/])', p) for p in paths)
-    if executable in ('rg', 'grep'):
-        return any(re.search(r'(?:^|/)Documents/handoff(?:/|$)|(?:^|/)\.claude/projects/[^/]+/memory(?:/|$)', p)
-                   for p in paths)
-    return False
+        protected = RECORD_ARG
+    elif executable in ('rg', 'grep'):
+        protected = HISTORY_ARG
+    else:
+        return False
+    return any(protected.search(arg.replace('${HOME}', '~').replace('$HOME', '~')) for arg in args)
 
 
 def blocked(command):
-    if any(blocked(sub) for sub in substitutions(command)):
-        return True
     try:
+        if '<<' in command:
+            command = without_heredoc_bodies(command)
+        if any(blocked(sub) for sub in substitutions(command)):
+            return True
         lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|()<>\n')
         lexer.whitespace = ' \t\r'
         lexer.whitespace_split = True
@@ -76,7 +116,7 @@ def blocked(command):
         segments.append(tokens)
         return any(segment_blocked(segment) for segment in segments)
     except ValueError:
-        return True
+        return UNPARSED_PATH.search(command) is not None
 
 
 def main(stdin=None, stdout=None):
