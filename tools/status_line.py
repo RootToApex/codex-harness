@@ -15,6 +15,34 @@ TAIL_BYTES = 256 * 1024
 STATE_READ_ERROR = '상태 읽기 실패'
 STOP_HOOK_ERROR_TTL = 3 * 86400
 STOP_HOOK_ERROR_BYTES = 8192
+OBSERVED_CLI_VERSION = 'codex-cli-version.txt'
+CHECKED_CLI_VERSION = 'codex-isolation-version.txt'
+CLI_VERSION_FAILED = '확인 실패'
+CLI_VERSION_NUMBER = r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?'
+
+
+def read_cli_version(path):
+    try:
+        if path.is_file():
+            with path.open(encoding='utf-8') as stream:
+                version = stream.read(129).strip()
+            if version == CLI_VERSION_FAILED or re.fullmatch(CLI_VERSION_NUMBER, version):
+                return version
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def cli_version_warning(state, current):
+    if current is None:
+        return None
+    if current == CLI_VERSION_FAILED:
+        return '격리 점검 필요: Codex CLI 버전 확인 실패'
+    checked = read_cli_version(state / CHECKED_CLI_VERSION)
+    if checked == current:
+        return None
+    detail = '점검 ' + checked if checked and checked != CLI_VERSION_FAILED else '점검 기록 없음'
+    return '격리 점검 필요: codex %s (%s)' % (current, detail)
 
 
 def object_json(raw):
@@ -136,6 +164,10 @@ def collect(session_id=None):
     result = {'counts': dict.fromkeys(('running', 'queued', 'awaiting_input', 'awaiting_continue', 'review_ready', 'failed', 'apply_interrupted'), 0), 'jobs': [],
               'owner': 0, 'orphaned': 0, 'cleanup_failed': 0, 'storage_failed': 0, 'remote_unconfirmed': 0}
     result['stop_hook_error'] = recent_stop_hook_error(state, session_id)
+    version = read_cli_version(state / OBSERVED_CLI_VERSION)
+    warning = cli_version_warning(state, version)
+    if warning:
+        result['cli_version_warning'] = warning
     db = None
     try:
         path = state.absolute() / 'harness.sqlite3'
@@ -245,11 +277,13 @@ def compact(value):
 
 def render(result):
     counts = result['counts']
-    hook_notice = ' · 종료훅 오류' if result.get('stop_hook_error') else ''
+    notice = ' · 종료훅 오류' if result.get('stop_hook_error') else ''
+    if result.get('cli_version_warning'):
+        notice += ' · ' + result['cli_version_warning']
     if not any(counts.values()) and not any(result.get(k, 0) for k in ('owner', 'cleanup_failed', 'storage_failed','remote_unconfirmed','remote_error')):
         if result.get('error'):
-            return 'Codex ?' + hook_notice
-        return 'Codex' + hook_notice if hook_notice else ''
+            return 'Codex ?' + notice
+        return 'Codex' + notice if notice else ''
     text = 'Codex 내 ' + ' '.join(symbol + str(counts[key]) for key, symbol in
                              (('running', '▶'), ('queued', '⏸'), ('awaiting_input', '❓'), ('awaiting_continue', '🔁')) if counts[key])
     pending = sum(counts.get(k, 0) for k in ('review_ready', 'failed', 'apply_interrupted'))
@@ -276,7 +310,7 @@ def render(result):
         text += '(새 ' + compact(total('new_tokens', True)) + '·출력 ' + compact(total('output_tokens', True)) + ')'
     if result.get('error'):
         text += ' · ?'
-    return text + hook_notice
+    return text + notice
 
 
 def main():

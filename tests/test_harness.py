@@ -200,6 +200,102 @@ class HarnessTests(unittest.TestCase):
         self.doc['checks'] = [check]
         return check
 
+    def test_start_and_execution_record_codex_version_without_blocking(self):
+        fake = self.base / 'versioned_codex.py'
+        fake.write_text(
+            'import runpy, sys\n'
+            'if sys.argv[1:] == ["--version"]:\n'
+            '    print("codex-cli 0.170.0")\n'
+            'else:\n'
+            '    runpy.run_path(%r, run_name="__main__")\n' % str(ROOT / 'tests/fake_codex.py'))
+        self.env['HARNESS_CODEX_CMD'] = json.dumps([sys.executable, str(fake)])
+        self.state.mkdir(exist_ok=True)
+        (self.state / 'codex-isolation-version.txt').write_text('0.162.1\n')
+        path = self.base / 'version-instruction.json'
+        h.save_json(path, self.doc)
+        started = self.cli('start', '--instruction', str(path))
+        job = started['job_id']
+        self.jobs.append(job)
+        self.assertEqual(started['cli_version'], '0.170.0')
+        self.assertIn('점검 0.162.1', started['cli_version_warning'])
+        done = self.wait(job)
+        self.assertEqual(done['state'], 'review_ready')
+        self.assertEqual(self.db_run(job)['cli_version'], '0.170.0')
+        facts = h.read_json(Path(done['artifact_paths']['run']) / 'execution.json')
+        self.assertEqual(facts['cli_version'], '0.170.0')
+
+    def test_version_probe_timeout_and_invalid_output_are_nonfatal(self):
+        command = [sys.executable, str(ROOT / 'tests/fake_codex.py')]
+        with mock.patch.object(h.subprocess, 'run', side_effect=subprocess.TimeoutExpired(command, 1)) as run:
+            self.assertEqual(h.probe_cli_version(command), '확인 실패')
+            self.assertEqual(run.call_args.args[0], command + ['--version'])
+            self.assertLessEqual(run.call_args.kwargs['timeout'], 1)
+        with mock.patch.object(h.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                command, 0, 'unexpected text\n', '')):
+            self.assertEqual(h.probe_cli_version(command), '확인 실패')
+
+    def test_legacy_job_without_cli_command_starts_and_resumes(self):
+        self.env['FAKE_CODEX_SCENARIO'] = 'question'
+        path = self.base / 'legacy-instruction.json'
+        h.save_json(path, self.doc)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            store = h.Store()
+            with contextlib.closing(store.db):
+                with mock.patch.object(h, 'spawn_supervisor'), \
+                     mock.patch.object(h, 'probe_cli_version', side_effect=RuntimeError('version query failed')):
+                    started, code = h.start(store, path)
+                self.assertEqual((code, started['state'], started['cli_version']),
+                                 (0, 'queued', '확인 실패'))
+                job_id = started['job_id']
+                self.jobs.append(job_id)
+                job = store.get(job_id)
+                del job['codex_command']
+                run = store.run(job['latest_run_id'])
+                del run['cli_version']
+                store.put(job)
+                store.put_run(run)
+                dedup, code = h.start(store, path)
+                self.assertEqual((code, dedup['deduplicated'], dedup['cli_version']),
+                                 (0, True, '확인 실패'))
+                h.spawn_supervisor(store, job)
+        first = self.wait(job_id)
+        self.assertEqual((first['state'], first['reason']), ('awaiting_input', 'blocking_questions'))
+        self.assertEqual(self.db_run(job_id)['cli_version'], '확인 실패')
+
+        answer = self.base / 'legacy-answer.txt'
+        answer.write_text('계속 진행')
+        self.assertEqual(self.cli('resume', job_id, '--input', str(answer))['state'], 'queued')
+        done = self.wait(job_id)
+        self.assertEqual((done['state'], done['reason']), ('review_ready', 'completed'))
+        run = self.db_run(job_id)
+        self.assertEqual(run['cli_version'], '확인 실패')
+        self.assertEqual(h.read_json(Path(run['artifact_dir']) / 'execution.json')['cli_version'], '확인 실패')
+
+    def test_invalid_cli_command_skips_version_subprocess(self):
+        fallback = [sys.executable, str(ROOT / 'tests/fake_codex.py')]
+        with mock.patch.object(h.subprocess, 'run') as run, \
+             mock.patch.object(h, 'configured_command', return_value=fallback):
+            for command in (None, 'codex', [], ['codex', 1], [''], ['codex\0']):
+                with self.subTest(command=command):
+                    job = {'codex_command': command}
+                    self.assertEqual(h.probe_cli_version(command), '확인 실패')
+                    self.assertEqual(h.observe_cli_version(job), '확인 실패')
+                    self.assertEqual(h.job_codex_command(job), fallback)
+            run.assert_not_called()
+
+    def test_cli_version_record_and_cache_failures_are_nonfatal(self):
+        store = mock.Mock(root=self.state)
+        store.patch_run.side_effect = RuntimeError('version record write failed')
+        with mock.patch.object(h, 'probe_cli_version', return_value='0.170.0'), \
+             mock.patch.object(h, 'atomic_bytes', side_effect=RuntimeError('version cache write failed')):
+            version = h.record_run_cli_version(store, {'codex_command': ['fake-codex']},
+                                               'run-id', env={}, cwd=self.base)
+        self.assertEqual(version, '확인 실패')
+        self.assertEqual(store.patch_run.call_args_list, [
+            mock.call('run-id', cli_version='0.170.0'),
+            mock.call('run-id', cli_version='확인 실패'),
+        ])
+
     def test_harness_check_pass_apply_and_cleanup(self):
         check = self.harness_check()
         job = self.start()

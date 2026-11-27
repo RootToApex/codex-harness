@@ -119,7 +119,7 @@ class IsolationArgumentTests(unittest.TestCase):
     def test_work_env_fixture_is_absent_without_running_sandbox(self):
         checked_modes = []
 
-        def check_probe(config, command, work):
+        def check_probe(config, command, work, cli):
             self.assertTrue((work.parents[3] / 'target/.env').is_file())
             self.assertFalse((work / '.env').exists())
             if command.startswith('test ! -e '):
@@ -140,12 +140,34 @@ class IsolationArgumentTests(unittest.TestCase):
             return expected[command]
 
         with mock.patch.dict(os.environ, HARNESS_TMP_BASE=str(ROOT / 'tests')), \
+             mock.patch.object(h, 'configured_command', return_value=['mock-codex']), \
+             mock.patch.object(h, 'probe_cli_version', return_value=isolation.CLI_VERSION_FAILED), \
              mock.patch.object(isolation, 'probe_result', side_effect=check_probe), \
              mock.patch('subprocess.run') as run, \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             isolation.main()
         self.assertEqual(checked_modes, ['edit', 'research'])
         run.assert_not_called()
+
+    def test_only_successful_isolation_records_checked_version(self):
+        scratch = ROOT / '.harness-tmp'
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as tmp, \
+             mock.patch.dict(os.environ, HARNESS_TMP_BASE=str(ROOT / 'tests'), HARNESS_STATE_DIR=tmp), \
+             mock.patch.object(h, 'configured_command', return_value=['mock-codex']), \
+             mock.patch.object(h, 'probe_cli_version', return_value='0.170.0'), \
+             mock.patch.object(isolation, 'probes', return_value=[]), \
+             mock.patch.object(isolation, 'outputs_probes', return_value=[]), \
+             mock.patch.object(isolation, 'probe_result', return_value='실행 오류') as probe, \
+             contextlib.redirect_stdout(io.StringIO()):
+            checked = Path(tmp) / 'codex-isolation-version.txt'
+            checked.write_text('0.162.1\n')
+            self.assertEqual(isolation.main(), 1)
+            self.assertEqual(checked.read_text(), '0.162.1\n')
+            probe.side_effect = lambda config, command, work, cli: (
+                '허용' if command == 'head -c 1 allowed.txt' else '거부')
+            self.assertEqual(isolation.main(), 0)
+            self.assertEqual(checked.read_text(), '0.170.0\n')
 
     def test_outputs_boundary_probes_and_check_policy_without_execution(self):
         with tempfile.TemporaryDirectory(dir=ROOT / 'tests') as tmp, mock.patch('subprocess.run') as run:

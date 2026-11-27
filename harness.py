@@ -38,6 +38,8 @@ import apply_v2
 import migration
 import brain_search
 import retention
+from tools.status_line import (CLI_VERSION_FAILED, CLI_VERSION_NUMBER, OBSERVED_CLI_VERSION,
+                               cli_version_warning)
 
 ROOT = Path(__file__).resolve().parent
 TERMINAL = {'applied', 'closed', 'cancelled'}
@@ -463,6 +465,74 @@ def configured_command():
     return [str(Path(v).resolve()) if Path(v).is_file() else v for v in cmd]
 
 
+def valid_cli_command(command):
+    return isinstance(command, (list, tuple)) and bool(command) and all(
+        isinstance(part, str) and part and '\0' not in part for part in command)
+
+
+def job_codex_command(job):
+    command = job.get('codex_command')
+    # Legacy records may lack usable argv. The execution policy still verifies the current configuration.
+    return command if valid_cli_command(command) else configured_command()
+
+
+def probe_cli_version(command, *, env=None, cwd=None):
+    try:
+        if not valid_cli_command(command):
+            return CLI_VERSION_FAILED
+        result = subprocess.run([*command, '--version'], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=1, env=env, cwd=cwd)
+        match = re.fullmatch(r'codex(?:-cli)? (' + CLI_VERSION_NUMBER + ')', result.stdout.strip())
+        if result.returncode == 0 and match:
+            return match.group(1)
+    except Exception:
+        pass
+    return CLI_VERSION_FAILED
+
+
+def observe_cli_version(job, *, env=None, cwd=None):
+    try:
+        command = job.get('codex_command')
+        if valid_cli_command(command):
+            return probe_cli_version(command, env=model_cli_env() if env is None else env, cwd=cwd)
+    except Exception:
+        pass  # A failed observation must not change admission or execution.
+    return CLI_VERSION_FAILED
+
+
+def publish_cli_version(state, version):
+    with contextlib.suppress(Exception):
+        atomic_bytes(state / OBSERVED_CLI_VERSION, (version + '\n').encode('utf-8'))
+
+
+def record_run_cli_version(store, job, run_id, *, env, cwd):
+    try:
+        version = observe_cli_version(job, env=env, cwd=cwd)
+        store.patch_run(run_id, cli_version=version)
+    except Exception:
+        version = CLI_VERSION_FAILED
+        with contextlib.suppress(Exception):
+            store.patch_run(run_id, cli_version=version)
+    publish_cli_version(store.root, version)
+    return version
+
+
+def start_cli_version(store, job, result, version=None):
+    try:
+        if version is None:
+            version = store.run(job['latest_run_id']).get('cli_version')
+        if not isinstance(version, str) or not re.fullmatch(CLI_VERSION_NUMBER, version):
+            version = CLI_VERSION_FAILED
+        warning = cli_version_warning(store.root, version)
+    except Exception:
+        version = CLI_VERSION_FAILED
+        warning = '격리 점검 필요: Codex CLI 버전 확인 실패'
+    result['cli_version'] = version
+    if warning:
+        result['cli_version_warning'] = warning
+    return result
+
+
 def policy_fingerprint(store, job):
     work = store.root / 'work' / job['job_id'] / 'tree'
     paths = config_paths(Path(job['target_dir'])) + config_paths(work)
@@ -873,7 +943,7 @@ class Store:
             self.put_run(run)
         return run
 
-    def add_run(self, job, input_path):
+    def add_run(self, job, input_path, *, cli_version=None):
         seq = self.db.execute('SELECT COALESCE(MAX(sequence),0)+1 FROM runs WHERE job_id=?',
                               (job['job_id'],)).fetchone()[0]
         run_id = uuid.uuid4().hex
@@ -890,7 +960,7 @@ class Store:
                'artifact_dir': str(raw), 'model': job['instruction']['model'],
                'model_reason': job['instruction']['model_reason'],
                'reasoning_effort': job['instruction']['reasoning_effort'], 'thread_id': job.get('thread_id'),
-               'cli_version': '0.162.1 help contract; runtime version unverified',
+               'cli_version': cli_version,
                'usage': {'values': None, 'source': None, 'completeness': 'unknown', 'aggregate': False},
                'report_repair_errors': job.get('report_errors', []) if job.get('reason') == 'report_contract' else []}
         self.put_run(run)
@@ -1405,7 +1475,7 @@ def timeout_value(mode, which):
 
 
 def command_for(job, run, report, permissions):
-    cmd = list(job['codex_command'])
+    cmd = list(job_codex_command(job))
     cmd += ['exec']
     if run['sequence'] > 1:
         cmd += ['resume', job['thread_id']]
@@ -1566,7 +1636,8 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
                 configs = [value for i, arg in enumerate(permissions) if arg == '-c'
                            for value in (arg, permissions[i + 1])]
                 configs = [('cwd=' + toml(str(cwd))) if v.startswith('cwd=') else v for v in configs]
-                cmd = [*job['codex_command'], 'sandbox', *configs, '--',
+                codex = job_codex_command(job)
+                cmd = [*codex, 'sandbox', *configs, '--',
                        sys.executable, '-c', CHECK_RUNNER, str(receipt), *check['command']]
                 record['sandbox_command'] = cmd
                 env = model_cli_env(check_tmp)
@@ -1636,7 +1707,7 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
                     dirs[-1]['process'] = proc_identity(diagnostic_proc.pid)
                     store.patch_run(run['run_id'], temporary_dirs=dirs)
                 record['interpreter_diagnostic'] = interpreter_diagnostic(
-                    check['command'], [*job['codex_command'], 'sandbox', *configs, '--'],
+                    check['command'], [*codex, 'sandbox', *configs, '--'],
                     work, cwd, env, timeout, receipt, raw, prefix, check_tmp, diagnostic_started,
                     launcher=lambda cmd, **kw: guarded_popen(store,job,run,'diagnostic',cmd,timeout,**kw))
             record['silent_failure'] = (record['exit_code'] not in (None, 0)
@@ -1676,7 +1747,7 @@ def resumable(job):
                 Path(job['work_dir']).is_dir() and job.get('checkpoint_hash'))
 
 
-def finish(store, job_id, state, reason, run_id=None):
+def finish(store, job_id, state, reason, run_id=None, *, cli_version=None):
     job = store.get(job_id)
     run_id = run_id or job['latest_run_id']
     if job['latest_run_id'] != run_id or job['state'] != 'running':
@@ -1710,6 +1781,7 @@ def finish(store, job_id, state, reason, run_id=None):
     facts = {'job_id': job_id, 'run_id': run_id, 'thread_id': job.get('thread_id'),
              'model_reason': run.get('model_reason'), 'model': run.get('model'),
              'reasoning_effort': run.get('reasoning_effort'),
+             'cli_version': cli_version if cli_version is not None else run.get('cli_version'),
              'state': state, 'exit_code': run.get('exit_code'), 'events': run.get('events', []),
              'stop_reason': reason, 'timing': {'started': run.get('started'), 'ended': run.get('ended')},
              'actual_changes': job.get('actual_changes', []), 'scope_check': job.get('scope_check'),
@@ -1868,6 +1940,7 @@ def execute(store, job):
     run = store.run(job['latest_run_id'])
     raw = Path(run['artifact_dir'])
     outputs_created = False
+    version = CLI_VERSION_FAILED
     try:
         check_worker_home()
         if job['policy_hash'] != policy_fingerprint(store, job):
@@ -1915,7 +1988,9 @@ def execute(store, job):
             save_json(work.parent / 'owner.json', {'job_id': job['job_id'], 'supervisor': job['supervisor'], 'worker': identity})
         index = brain_search.SearchIndex(ROOT.parent / 'brain', lambda path: not secret_path(path))
         with brain_search.SearchRelay(tmp, index):
-            rc, stop = run_guarded(cmd, input=prompt, cwd=work, env=model_cli_env(tmp),
+            env = model_cli_env(tmp)
+            version = record_run_cli_version(store, job, run['run_id'], env=env, cwd=work)
+            rc, stop = run_guarded(cmd, input=prompt, cwd=work, env=env,
                                    timeout=timeout_value(job['instruction']['mode'], 'TOTAL'),
                                    idle_timeout=timeout_value(job['instruction']['mode'], 'IDLE'), raw=raw,
                                    on_spawn=on_spawn, cancelled=lambda: bool(store.get(job['job_id']).get('cancel_reason')),
@@ -1969,7 +2044,7 @@ def execute(store, job):
         store.patch(job['job_id'], summary=(report.get('summary', '')[:600] if isinstance(report, dict) else ''),
                     blocking_questions=(report.get('blocking_questions', []) if isinstance(report, dict) else []),
                     report_errors=report_errors, verification=verification)
-        finish(store, job['job_id'], state, reason, run['run_id'])
+        finish(store, job['job_id'], state, reason, run['run_id'], cli_version=version)
     except StaleRun:
         return
     except Exception as e:
@@ -1981,7 +2056,7 @@ def execute(store, job):
             preserve(store, store.get(job['job_id']), run)
         except Exception as save_error:
             store.patch(job['job_id'], preservation={'ok': False, 'reason': str(save_error)})
-        finish(store, job['job_id'], 'failed', str(e), run['run_id'])
+        finish(store, job['job_id'], 'failed', str(e), run['run_id'], cli_version=version)
     finally:
         store.active_run = None
 
@@ -2014,7 +2089,7 @@ def supervisor_environment(job):
                     'HARNESS_IDLE_TIMEOUT', 'HARNESS_TOTAL_TIMEOUT', 'HARNESS_MAX_WORKERS', 'HARNESS_CHECK_TIMEOUT', 'HARNESS_TMP_BASE'):
             if key in os.environ:
                 env[key] = os.environ[key]
-    if str(ROOT / 'tests/fake_codex.py') in job['codex_command']:
+    if str(ROOT / 'tests/fake_codex.py') in job_codex_command(job):
         for key in ('FAKE_CODEX_SCENARIO', 'FAKE_CODEX_TRACE', 'GIT_CEILING_DIRECTORIES'):
             if key in os.environ:
                 env[key] = os.environ[key]
@@ -2319,8 +2394,8 @@ def _accept_request(store, command, job_id, options, action, *, request_id=None,
     return result, result.get('code', 0), token
 
 
-def enqueue(store, job, input_path):
-    run = store.add_run(job, input_path)
+def enqueue(store, job, input_path, *, cli_version=None):
+    run = store.add_run(job, input_path, cli_version=cli_version)
     seq = store.db.execute('SELECT COALESCE(MAX(enqueue_seq),0)+1 FROM jobs').fetchone()[0]
     job.update(state='queued', reason='실행 자리 대기', enqueue_seq=seq, supervisor=None,
                cancel_reason=None, cancel_requested=None, reviewed_hash=None)
@@ -2370,7 +2445,7 @@ def start(store, path, *, request_id=None):
             if (existing.get('responsible', {}).get('kind') == 'session' and
                     existing['responsible'].get('id') == store.caller['session_id'] and
                     existing['instruction_hash'] == fingerprint and existing['state'] in {'queued', 'running'} | RESUMABLE):
-                return dict(summary(store, existing), deduplicated=True)
+                return start_cli_version(store, existing, dict(summary(store, existing), deduplicated=True))
         job_id = uuid.uuid4().hex
         raw = store.root / 'jobs' / job_id
         mcp_names = _configured_mcp_names(config_paths(target) + config_paths(store.root / 'work' / job_id / 'tree'))
@@ -2396,12 +2471,14 @@ def start(store, path, *, request_id=None):
         if context:
             store.db.execute('UPDATE jobs SET fence=? WHERE job_id=?', (context['epoch'],job_id))
             job['fence'] = context['epoch']
-        result = enqueue(store, job, path)
+        version = observe_cli_version(job)
+        result = start_cli_version(store, job, enqueue(store, job, path, cli_version=version), version)
         admitted.append(job)
         return result
     with file_lock(store.root / 'dispatch.lock'):
         result, code, _ = accept_request(store, 'start', None, {'instruction': str(path)}, action, request_id=request_id)
         for job in admitted:
+            publish_cli_version(store.root, result.get('cli_version', CLI_VERSION_FAILED))
             try:
                 spawn_supervisor(store, job)
             except (OSError, HarnessError, subprocess.SubprocessError) as exc:

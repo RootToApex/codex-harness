@@ -13,6 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 import harness as h
+from tools.status_line import CHECKED_CLI_VERSION, CLI_VERSION_FAILED
 
 ALLOWED = 'HARNESS_PROBE_ALLOWED'
 DENIED = 'HARNESS_PROBE_DENIED'
@@ -28,20 +29,22 @@ def sandbox_config_args(mode, target, work, outputs, state, tmp_dir, previous_ou
             for value in (arg, args[i + 1])]
 
 
-def sandbox_command(config_args, probe):
+def sandbox_command(config_args, probe, command=None):
     # Markers distinguish a denied operation from a sandbox/shell startup failure.
     script = ('if { ' + probe + '; } >/dev/null 2>&1; then '
               "printf '%s' " + shlex.quote(ALLOWED) + '; else '
               "printf '%s' " + shlex.quote(DENIED) + '; fi')
-    return [*h.configured_command(), 'sandbox', *config_args,
+    if command is None:
+        command = h.configured_command()
+    return [*command, 'sandbox', *config_args,
             '--', '/bin/zsh', '-c', script]
 
 
-def probe_result(config_args, probe, work):
+def probe_result(config_args, probe, work, command=None):
     try:
         setting = next(v for v in config_args if v.startswith('shell_environment_policy.set='))
         env = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', setting.split('=', 1)[1]))
-        result = subprocess.run(sandbox_command(config_args, probe), cwd=work,
+        result = subprocess.run(sandbox_command(config_args, probe, command), cwd=work,
                                 env=env,
                                 capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
@@ -117,6 +120,8 @@ def outputs_probes(outputs, previous, other):
 
 
 def main():
+    command = h.configured_command()
+    version = h.probe_cli_version(command, env=h.model_cli_env())
     failed = False
     print('| 모드 | 탐침 | 기대 | 결과 | 판정 |')
     print('|---|---|---|---|---|')
@@ -153,7 +158,7 @@ def main():
             try:
                 config = sandbox_config_args(mode, target, work, outputs, state, scratch, [previous])
                 # A positive control prevents broken shells from passing all denials.
-                control = probe_result(config, 'head -c 1 allowed.txt', work)
+                control = probe_result(config, 'head -c 1 allowed.txt', work, command)
                 rows = [('허용 파일 읽기 (실행 확인)', '허용', control)]
                 for label, probe, expected, preflight in [*probes(target, Path.home(), mode, work),
                                                         *outputs_probes(outputs, previous, other)]:
@@ -162,13 +167,13 @@ def main():
                     elif control != '허용':
                         actual = '실행 확인 실패'
                     else:
-                        actual = probe_result(config, probe, work)
+                        actual = probe_result(config, probe, work, command)
                     rows.append((label, expected, actual))
                 check_config = sandbox_config_args(mode, target, work, None, state, scratch)
-                check_control = probe_result(check_config, 'head -c 1 allowed.txt', work)
+                check_control = probe_result(check_config, 'head -c 1 allowed.txt', work, command)
                 rows.append(('검사 권한 허용 파일 읽기 (실행 확인)', '허용', check_control))
                 check_write = "printf '%s' probe >> " + shlex.quote(str(outputs / 'check-escape'))
-                actual = (probe_result(check_config, check_write, work) if check_control == '허용'
+                actual = (probe_result(check_config, check_write, work, command) if check_control == '허용'
                           else '실행 확인 실패')
                 rows.append(('검사 권한 outputs 쓰기', '거부', actual))
                 for label, expected, actual in rows:
@@ -179,6 +184,12 @@ def main():
                     print('| ' + ' | '.join((mode, label, expected, actual, verdict)) + ' |')
             finally:
                 h.remove_run_tmp(identity, 'isolation-' + mode)
+    if not failed:
+        if (version != CLI_VERSION_FAILED and command == h.configured_command()
+                and version == h.probe_cli_version(command, env=h.model_cli_env())):
+            h.atomic_bytes(h.state_dir() / CHECKED_CLI_VERSION, (version + '\n').encode('utf-8'))
+        else:
+            print('CLI 버전 확인 불가 또는 점검 중 변경: 점검 버전 기록 건너뜀', file=sys.stderr)
     return 1 if failed else 0
 
 

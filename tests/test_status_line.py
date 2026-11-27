@@ -78,6 +78,23 @@ class StatusLineTests(unittest.TestCase):
         self.assertEqual(output, '')
         print('STATUS_LINE_EXAMPLE empty=' + repr(output) + ' elapsed_ms=%.2f' % elapsed)
 
+    def test_cli_version_notice_uses_state_files_only(self):
+        observed = self.state / 'codex-cli-version.txt'
+        checked = self.state / 'codex-isolation-version.txt'
+        observed.write_text('0.170.0\n')
+        with mock.patch.dict(os.environ, self.env), mock.patch('subprocess.run') as run:
+            missing = status_line.collect()
+            self.assertIn('점검 기록 없음', status_line.render(missing))
+            checked.write_text('0.162.1\n')
+            mismatch = status_line.collect()
+            self.assertIn('codex 0.170.0 (점검 0.162.1)', status_line.render(mismatch))
+            self.assertEqual(mismatch['cli_version_warning'], '격리 점검 필요: codex 0.170.0 (점검 0.162.1)')
+            checked.write_text('0.170.0\n')
+            self.assertEqual(status_line.render(status_line.collect()), '')
+            observed.write_text('확인 실패\n')
+            self.assertIn('CLI 버전 확인 실패', status_line.render(status_line.collect()))
+            run.assert_not_called()
+
     def test_recent_stop_hook_error_is_shown_only_for_its_session(self):
         folder = self.state / 'stop-hook-errors'
         folder.mkdir()

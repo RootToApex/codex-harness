@@ -72,6 +72,61 @@ def hook_commands(state):
             for event,(name,timeout) in EVENTS.items()}
 
 
+def managed_hook(item, event, recorded):
+    if not isinstance(item, dict) or item.get('type') != 'command':
+        return False
+    command = item.get('command')
+    if not isinstance(command, str):
+        return False
+    if command in recorded:
+        return True
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return False
+    return (len(parts) == 4 and parts[0] == 'env' and parts[1].startswith('HARNESS_STATE_DIR=')
+            and Path(parts[3]) == ROOT / 'tools/hooks' / EVENTS[event][0])
+
+
+def update_hooks(hooks, commands, manifest, uninstall):
+    history = {}
+    for event, command in commands.items():
+        recorded = list(manifest.get('hook_history', {}).get(event, []))
+        previous = manifest.get('hooks', {}).get(event)
+        if previous and previous['command'] not in recorded:
+            recorded.append(previous['command'])
+        if not uninstall and command['command'] not in recorded:
+            recorded.append(command['command'])
+        history[event] = recorded
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise ValueError(event + ' 훅 배열 형식 오류')
+        result = []
+        replaced = False
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get('hooks', []), list):
+                raise ValueError(event + ' 훅 그룹 형식 오류')
+            items = group.get('hooks', [])
+            updated = []
+            for item in items:
+                if not managed_hook(item, event, recorded):
+                    updated.append(item)
+                elif not uninstall and not replaced:
+                    updated.append(dict(item, **command))
+                    replaced = True
+            if items == updated:
+                result.append(group)
+            elif updated:
+                result.append(dict(group, hooks=updated))
+        if not uninstall and not replaced:
+            result.append(dict(matcher='', hooks=[command]))
+        if result or (event in hooks and not groups) or event in manifest.get('original_events', []):
+            hooks[event] = result
+        else:
+            hooks.pop(event, None)
+    return history
+
+
 def install(dry_run=False,uninstall=False,reconciler_only=False,launchctl=launchctl):
     home=Path.home();state=Path(os.environ.get('HARNESS_STATE_DIR',str(home/'.local/state/codex-harness'))).expanduser().resolve()
     settings_path=home/'.claude/settings.json';status_path=home/'.claude/statusline/usage-status.sh'
@@ -83,27 +138,14 @@ def install(dry_run=False,uninstall=False,reconciler_only=False,launchctl=launch
     manifest=load(manifest_path,{}) if not reconciler_only else {}
     settings=None;desired_status=None;worker=[]
     if not reconciler_only:
-        settings=load(settings_path,{})
+        settings_target=settings_path.resolve()
+        settings=load(settings_target,{})
         if not isinstance(settings,dict) or not isinstance(settings.get('hooks',{}),dict):raise ValueError('settings.json hooks 형식 오류')
         desired_settings=copy.deepcopy(settings)
         hooks=desired_settings.setdefault('hooks',{})
-        commands=manifest.get('hooks',hook_commands(state)) if uninstall else hook_commands(state)
-        for event,command in commands.items():
-            groups=hooks.get(event,[])
-            if not isinstance(groups,list):raise ValueError(event+' 훅 배열 형식 오류')
-            if uninstall:
-                result=[]
-                for group in groups:
-                    updated=dict(group)
-                    updated['hooks']=[item for item in group.get('hooks',[]) if item!=command]
-                    if updated['hooks'] or not group.get('hooks'):result.append(updated)
-                if result:hooks[event]=result
-                elif event in hooks:
-                    if event in manifest.get('original_events',[]):hooks[event]=[]
-                    else:hooks.pop(event)
-            elif not any(command==item for group in groups for item in group.get('hooks',[])):
-                hooks.setdefault(event,[]).append(dict(matcher='',hooks=[command]))
-        if uninstall and not hooks and not manifest.get('had_hooks',True):desired_settings.pop('hooks',None)
+        commands=hook_commands(state)
+        history=update_hooks(hooks,commands,manifest,uninstall)
+        if uninstall and not hooks and not manifest.get('had_hooks','hooks' in settings):desired_settings.pop('hooks',None)
         if status_path.exists():
             current_status=status_path.read_bytes()
             if uninstall:
@@ -124,7 +166,11 @@ def install(dry_run=False,uninstall=False,reconciler_only=False,launchctl=launch
             if any(item['action']=='conflict' for item in worker):raise ValueError('일꾼 홈 충돌: setup_worker_home.py --update 출력 확인 필요')
         record('hooks','변경' if desired_settings!=settings else '건너뜀')
         record('statusline','변경' if desired_status is not None and (not status_path.exists() or desired_status!=status_path.read_bytes()) else '건너뜀')
-        if not uninstall:record('worker home','갱신' if any(a['action']!='unchanged' for a in worker) else '건너뜀')
+        if not uninstall:
+            worker_changes=any(a['action'] in ('create','update') for a in worker)
+            record('worker home','갱신' if worker_changes else '건너뜀')
+            if any(a['action']=='warning' for a in worker):
+                record('worker home config.toml','템플릿과 다름: 기존 파일 유지, 실행 시 로드하지 않음')
     value=plistlib.loads((ROOT/'tools/launchd'/ (LABEL+'.plist')).read_bytes())
     value['ProgramArguments']=[sys.executable,str(ROOT/'harness.py'),'reconcile']
     value['EnvironmentVariables'].update(HARNESS_STATE_DIR=str(state),PATH=os.environ.get('PATH','/usr/bin:/bin:/usr/sbin:/sbin'),HOME=str(home))
@@ -143,19 +189,21 @@ def install(dry_run=False,uninstall=False,reconciler_only=False,launchctl=launch
                     elif not status_path.exists():manifest['status_created']=True
                     manifest['status_installed_hash']=hashlib.sha256(desired_status).hexdigest()
                 manifest['hooks']=commands
+                manifest['hook_history']=history
                 # Persist restoration intent before touching settings/statusline.
                 intent=(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n').encode()
                 if not manifest_path.exists() or manifest_path.read_bytes()!=intent:
                     atomic_bytes(manifest_path,intent)
             if desired_settings!=settings:
                 if settings_path.exists():backup(settings_path,home)
-                atomic_bytes(settings_path,(json.dumps(desired_settings,ensure_ascii=False,indent=2)+'\n').encode())
+                mode=settings_target.stat().st_mode & 0o777 if settings_target.exists() else 0o600
+                atomic_bytes(settings_target,(json.dumps(desired_settings,ensure_ascii=False,indent=2)+'\n').encode(),mode)
             if desired_status is not None and (not status_path.exists() or desired_status!=status_path.read_bytes()):
                 if uninstall and status_path.exists():backup(status_path,home)
                 if uninstall and desired_status==b'' and manifest.get('status_created'):status_path.unlink()
                 else:atomic_bytes(status_path,desired_status,0o755)
             if not uninstall:
-                if any(a['action']!='unchanged' for a in worker):
+                if worker_changes:
                     result=subprocess.run([sys.executable,str(ROOT/'setup_worker_home.py'),str(home/'.codex-worker'),'--update'],capture_output=True,text=True)
                     if result.returncode:raise RuntimeError('일꾼 홈 갱신 실패: '+result.stdout+result.stderr)
                 expected=(ROOT/'worker_home/AGENTS.md').read_bytes()

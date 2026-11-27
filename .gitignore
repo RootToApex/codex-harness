@@ -1,3 +1,16 @@
 __pycache__/
 *.py[cod]
 tests/harness-test-*/
+/.harness-tmp/
+/.install-test-*/
+/.apply-test-*/
+/.remote-test-*/
+/harness-coalition-*/
+/harness-periodic-*/
+/tests/absolute-interpreter-*/
+/tests/check-runner-*/
+/tests/fix-snapshots-*/
+/tests/isolation/harness-isolation-*/
+/tests/outputs-*/
+/tests/sessions-*/
+/tests/tmp-base-*/
