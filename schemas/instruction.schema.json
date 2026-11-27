@@ -36,7 +36,17 @@
       ]
     },
     "model": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
+    },
+    "model_reason": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "reasoning_effort": {
+      "type": "string",
+      "enum": ["low", "medium", "high", "xhigh", "max"]
     },
     "target_dir": {
       "type": "string",
@@ -58,6 +68,7 @@
     },
     "related_decisions": {
       "type": "array",
+      "description": "빈 배열 허용; empty_reasons 불필요. 일꾼이 brain search로 관련 결정을 찾는다. 기존 결정 객체 목록도 허용한다.",
       "items": {
         "type": "object",
         "properties": {
@@ -109,6 +120,22 @@
       "type": "array",
       "items": {
         "type": "object",
+        "if": {
+          "properties": {"actor": {"enum": ["harness"]}},
+          "required": ["actor"]
+        },
+        "then": {
+          "properties": {
+            "command": {
+              "prefixItems": [{
+                "type": "string",
+                "pattern": "^/",
+                "format": "absolute-executable",
+                "description": "절대경로 해석기: 배차기 검증에서 파일 존재와 실행 권한도 확인한다."
+              }]
+            }
+          }
+        },
         "properties": {
           "id": {
             "type": "string",
@@ -137,6 +164,7 @@
             "type": "string",
             "enum": [
               "worker",
+              "harness",
               "hub",
               "ci"
             ]
@@ -187,6 +215,8 @@
     "acceptance_criteria",
     "mode",
     "model",
+    "model_reason",
+    "reasoning_effort",
     "target_dir",
     "read_scope",
     "write_scope",
