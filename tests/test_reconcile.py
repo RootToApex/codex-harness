@@ -583,11 +583,76 @@ class ReconcileTests(unittest.TestCase):
         ident=dict(path=str(path),git_root=str(self.root))
         rid=h.plan_resource(self.store,job,job['latest_run_id'],'worktree',ident)
         h.activate_resource(self.store,rid,ident)
-        result=subprocess.CompletedProcess([],0,b'worktree '+str(path).encode()+b'\0\0worktree /unrelated\0',b'')
-        with mock.patch.object(h,'git',return_value=result) as git:
+        common = self.root / '.git'
+        registration = common / 'worktrees' / 'missing'
+        registration.mkdir(parents=True)
+        (registration / 'gitdir').write_bytes(os.fsencode(path / '.git') + b'\n')
+        listed = subprocess.CompletedProcess([],0,b'worktree '+os.fsencode(path)+b'\0\0worktree /unrelated\0',b'')
+        common_dir = subprocess.CompletedProcess([],0,os.fsencode(common)+b'\n',b'')
+        with mock.patch.object(h,'git',side_effect=[listed, common_dir]) as git:
             h.reconcile_resource(self.store,rid,time.monotonic()+4)
-        self.assertEqual(git.call_args.args[1:],('worktree','remove','--force','--force',str(path)))
+        self.assertEqual(git.call_args_list, [
+            mock.call(self.root,'worktree','list','--porcelain','-z'),
+            mock.call(self.root,'rev-parse','--path-format=absolute','--git-common-dir'),
+        ])
+        self.assertFalse(registration.exists())
         self.assertEqual(self.store.db.execute('SELECT state FROM resources WHERE id=?',(rid,)).fetchone()[0],'released')
+
+    def test_half_deleted_worktree_and_workspace_errors_clear_in_stage_four(self):
+        job = self.job(state='cancelled')
+        owner = self.root / 'job-folder'
+        tree = owner / 'tree'
+        tree.mkdir(parents=True)
+        (tree / 'residue').write_text('leftover')
+        raw = Path(self.store.run(job['latest_run_id'])['artifact_dir'])
+        bundle = raw / 'changes.json'
+        h.save_json(bundle, {})
+        h.write_manifest(raw, {})
+        self.store.patch('job', work_dir=str(tree), git_root=str(self.root),
+                         preservation={'ok': True}, bundle_path=str(bundle),
+                         change_hash=h.digest(h.canonical({})))
+        common = self.root / '.git'
+        registration = common / 'worktrees' / 'tree'
+        registration.mkdir(parents=True)
+        (registration / 'gitdir').write_bytes(os.fsencode(tree / '.git') + b'\n')
+        other = common / 'worktrees' / 'tree-other'
+        other.mkdir()
+        other_gitdir = os.fsencode(owner / 'tree-other' / '.git') + b'\n'
+        (other / 'gitdir').write_bytes(other_gitdir)
+        outside = self.root / 'outside-registration'
+        outside.mkdir()
+        (outside / 'gitdir').write_bytes((registration / 'gitdir').read_bytes())
+        alias = common / 'worktrees' / 'alias'
+        alias.symlink_to(outside, target_is_directory=True)
+        for kind, ident in (('workspace', h.folder_identity(owner)),
+                            ('worktree', dict(path=str(tree), git_root=str(self.root)))):
+            h.plan_resource(self.store, job, job['latest_run_id'], kind, ident, resource_id=kind)
+            self.store.db.execute("UPDATE resources SET state='error',error='git failure' WHERE id=?", (kind,))
+            self.store.db.execute('INSERT INTO reconcile_failures VALUES(4,?,3,?)', (kind, 'git failure'))
+
+        def git(root, *args):
+            if args == ('worktree','list','--porcelain','-z'):
+                stdout = b'worktree '+os.fsencode(tree)+b'\0' if registration.exists() else b''
+            elif args[:2] == ('worktree','remove'):
+                raise h.HarnessError('git 실패: 작업 폴더에 .git이 없음')
+            else:
+                self.assertEqual(args, ('rev-parse','--path-format=absolute','--git-common-dir'))
+                stdout = os.fsencode(common)+b'\n'
+            return subprocess.CompletedProcess([], 0, stdout, b'')
+
+        with mock.patch.object(h, 'git', side_effect=git):
+            h.reconcile_stage(self.store, 4, time.monotonic()+4)
+
+        for kind in ('workspace', 'worktree'):
+            res = h._reconciler.resource(self.store, kind)
+            self.assertEqual((res['state'], res['error']), ('released', None))
+        self.assertFalse(self.store.db.execute('SELECT 1 FROM reconcile_failures').fetchone())
+        self.assertEqual(self.store.get('job')['cleanup'], {'ok': True, 'retained': False})
+        self.assertFalse(owner.exists())
+        self.assertFalse(registration.exists())
+        self.assertEqual((other / 'gitdir').read_bytes(), other_gitdir)
+        self.assertTrue(alias.is_symlink())
+        self.assertTrue((outside / 'gitdir').is_file())
 
     def test_deleted_repository_releases_worktree_without_touching_its_path(self):
         job = self.job()

@@ -223,15 +223,17 @@ def reconcile_items(store, stage, items, attempt, deadline, *, cursor_stage=None
     return done
 
 
-def remove_tree_incremental(path, deadline):
+def remove_tree_incremental(path, deadline, *, expected=None, remove_last=None):
     """Depth-first unlink with pinned dir fds; interruption leaves less work."""
     path = Path(path)
     if time.monotonic() >= deadline:
         raise ReconcileBudget('폴더 삭제 시간 몫 소진')
     if not path.exists() and not path.is_symlink():
         return
-    def empty(fd):
+    def empty(fd, keep=None):
         for name in os.listdir(fd):
+            if name == keep:
+                continue
             if time.monotonic() >= deadline:
                 raise ReconcileBudget('폴더 삭제 시간 몫 소진')
             try:
@@ -255,10 +257,14 @@ def remove_tree_incremental(path, deadline):
         fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
             before=os.fstat(fd)
-            empty(fd)
+            if expected is not None and not os.path.samestat(before, expected):
+                raise OSError('삭제 전 루트 교체')
+            empty(fd, remove_last)
             after=os.stat(path.name,dir_fd=parent,follow_symlinks=False)
             if (before.st_dev,before.st_ino)!=(after.st_dev,after.st_ino):
                 raise OSError('삭제 중 루트 교체')
+            if remove_last is not None:
+                os.unlink(remove_last, dir_fd=fd)
         finally:
             os.close(fd)
         os.rmdir(path.name,dir_fd=parent)
@@ -658,10 +664,57 @@ def release_worktree(job, ident, *, verify_existing=False):
         return
     path=ident['path']
     result=h.git(root,'worktree','list','--porcelain','-z')
-    registered=[v[len(b'worktree '):].decode() for v in result.stdout.split(b'\0') if v.startswith(b'worktree ')]
-    if path in registered:
+    if b'worktree '+os.fsencode(path) not in result.stdout.split(b'\0'):
+        return
+    marker=Path(path)/'.git'
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        remove_stale_worktree_registration(root, marker)
+    else:
         # Explicit path removes only this job's registration; never global prune.
         h.git(root,'worktree','remove','--force','--force',path)
+
+
+def remove_stale_worktree_registration(root, marker):
+    result = h.git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    common_dir = Path(os.fsdecode(result.stdout.removesuffix(b'\n')))
+    if not common_dir.is_absolute():
+        raise OSError('Git 공통 디렉터리 경로 불일치')
+    worktrees = common_dir.resolve(strict=True) / 'worktrees'
+    target = os.fsencode(marker)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    matches = []
+    parent = os.open(worktrees, directory_flags)
+    try:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    fd = os.open(entry.name, directory_flags, dir_fd=parent)
+                    try:
+                        info = os.stat('gitdir', dir_fd=fd, follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        marker_fd = os.open('gitdir', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                        with os.fdopen(marker_fd, 'rb') as gitdir:
+                            if not os.path.samestat(info, os.fstat(gitdir.fileno())):
+                                raise OSError('확인 중 Git 등록 파일 교체')
+                            if gitdir.read(len(target)+2).removesuffix(b'\n') == target:
+                                matches.append((entry.name, os.fstat(fd)))
+                    finally:
+                        os.close(fd)
+                except FileNotFoundError:
+                    continue
+    finally:
+        os.close(parent)
+    if len(matches) != 1:
+        raise OSError('작업 경로와 일치하는 Git 등록을 하나로 식별할 수 없음')
+    name, identity = matches[0]
+    # Keep the registration discoverable if cleanup is interrupted.
+    remove_tree_incremental(worktrees / name, time.monotonic() + command_timeout(),
+                            expected=identity, remove_last='gitdir')
 
 
 def registered_runs(store):
