@@ -81,6 +81,7 @@ def install(h):
     patch(h,'SUPERVISOR_ENTRY',[sys.executable,str(ROOT/'tests/run_session_fixture.py'),'harness'])
     patch(h,'GUARD_ENTRY',[sys.executable,str(ROOT/'tests/run_session_fixture.py'),'guard'])
     patch(h.coalition,'launchctl',launchctl)
+    patch(h.coalition,'host',lambda:'offline-test-host')
     patch(h.coalition,'identity',identity)
     patch(h.coalition,'current',lambda rec:rec['boot']=='offline-test-boot')
     patch(h.coalition,'members',members)

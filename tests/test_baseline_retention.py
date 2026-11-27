@@ -330,12 +330,27 @@ class BaselineRetentionTests(unittest.TestCase):
             return real_prune(store, name, deadline)
         with mock.patch.object(retention, 'prune_baseline', side_effect=interrupt):
             self.stage()
-        cursor = self.store.db.execute('SELECT item FROM reconcile_cursor WHERE stage=4').fetchone()[0]
+        cursor = self.store.db.execute('SELECT item FROM reconcile_cursor WHERE stage=?',
+                                       (retention.BASELINE_CURSOR_STAGE,)).fetchone()[0]
         self.assertEqual(cursor, 'baseline:interrupt-0')
         self.stage()
         self.assertTrue(all('baseline_pruned' in self.store.get('interrupt-%d' % i) for i in (1,2)))
         self.stage()
         self.assertTrue(all('baseline_pruned' in self.store.get('interrupt-%d' % i) for i in range(3)))
+
+    def test_deferred_baselines_rotate_even_when_resource_replaces_stage_cursor(self):
+        for i in range(51):
+            self.job('deferred-%02d' % i, resource='planned' if i < 50 else 'released')
+        self.store.db.execute("INSERT INTO resources(id,job_id,kind,state) VALUES(?,?,?,?)",
+                              ('z-retry', 'deferred-00', 'watcher', 'live'))
+        with mock.patch.object(h._reconciler, 'reconcile_resource', side_effect=OSError('retry')):
+            self.stage()
+            self.assertIsNone(self.store.get('deferred-50').get('baseline_pruned'))
+            self.assertEqual(self.store.db.execute(
+                'SELECT item FROM reconcile_cursor WHERE stage=4').fetchone(), ('z-retry',))
+            self.stage()
+        self.assertIn('baseline_pruned', self.store.get('deferred-50'))
+        self.assertNotIn('baseline_pruned', self.store.get('deferred-00'))
 
     def test_12_remote_host_uses_local_rows_only(self):
         for name, resource in (('host-ok', 'released'), ('host-busy', 'planned')):

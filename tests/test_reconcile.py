@@ -51,7 +51,9 @@ class FakeLaunchctl:
 
 class ReconcileTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix='reconcile-', dir=Path(__file__).parent)
+        scratch = Path(__file__).resolve().parents[1] / '.harness-tmp'
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(prefix='reconcile-', dir=scratch)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         env = mock.patch.dict(os.environ, HARNESS_STATE_DIR=str(self.root / 'state'), HARNESS_TMP_BASE=str(self.root))
@@ -334,6 +336,26 @@ class ReconcileTests(unittest.TestCase):
         h.reconcile_items(self.store, 4, ['a','b','c'], interrupt, time.monotonic()+2)
         self.assertEqual(seen[-2:], ['a','b'])
 
+    def test_identical_cleanup_failures_do_not_change_revision(self):
+        job = self.job(state='closed')
+        path = self.root / 'temp'
+        path.mkdir()
+        ident = h.folder_identity(path)
+        rid = h.plan_resource(self.store, job, job['latest_run_id'], 'temporary', ident)
+        h.activate_resource(self.store, rid, ident)
+        with mock.patch.object(h._reconciler, 'remove_tree_incremental',
+                               side_effect=OSError('still failing')):
+            for _ in range(3):
+                self.assertEqual(h.reconcile(self.store)['errors'], {})
+            before = self.store.get('job')
+            self.assertIn('still failing', before['cleanup']['reason'])
+            for _ in range(3):
+                self.assertEqual(h.reconcile(self.store)['errors'], {})
+                self.assertEqual(self.store.get('job')['revision'], before['revision'])
+        row = self.store.db.execute(
+            'SELECT failures FROM reconcile_failures WHERE stage=4 AND item=?', (rid,)).fetchone()
+        self.assertEqual(row, (6,))
+
     def test_external_command_timeout_is_remaining_budget(self):
         with mock.patch.object(h.subprocess, 'run') as run:
             with h.reconcile_budget(time.monotonic()+0.3):
@@ -382,8 +404,9 @@ class ReconcileTests(unittest.TestCase):
 
     def test_dead_running_term_then_kill_before_verdict_and_slot_release(self):
         job=self.job(state='running')
-        h.plan_resource(self.store,job,job['latest_run_id'],'coalition', dict(host='host',boot='boot',coalition=42,label='label'), resource_id='coalition')
-        h.activate_resource(self.store,'coalition',dict(host='host',boot='boot',coalition=42,label='label'))
+        ident=dict(host=h.coalition.host(),boot='boot',coalition=42,label='label')
+        h.plan_resource(self.store,job,job['latest_run_id'],'coalition',ident,resource_id='coalition')
+        h.activate_resource(self.store,'coalition',ident)
         with mock.patch.object(h.coalition,'reap',side_effect=[False,True]) as reap:
             h.reconcile_running(self.store,job['job_id'],time.monotonic()+4)
             self.assertEqual(self.store.get(job['job_id'])['state'],'running')
@@ -475,7 +498,7 @@ class ReconcileTests(unittest.TestCase):
 
     def test_term_and_kill_never_happen_in_same_collector_cycle(self):
         job=self.job(state='running')
-        ident=dict(host='host',boot='boot',coalition=42,label='label')
+        ident=dict(host=h.coalition.host(),boot='boot',coalition=42,label='label')
         rid=h.plan_resource(self.store,job,job['latest_run_id'],'coalition',ident)
         h.activate_resource(self.store,rid,ident)
         with mock.patch.object(h.coalition,'reap',return_value=False) as reap, \
@@ -530,6 +553,131 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(git.call_args.args[1:],('worktree','remove','--force','--force',str(path)))
         self.assertEqual(self.store.db.execute('SELECT state FROM resources WHERE id=?',(rid,)).fetchone()[0],'released')
 
+    def test_deleted_repository_releases_worktree_without_touching_its_path(self):
+        job = self.job()
+        path = self.root/'still-present'
+        path.mkdir()
+        ident = dict(path=str(path), git_root=str(self.root/'missing-repository'))
+        rid = h.plan_resource(self.store, job, job['latest_run_id'], 'worktree', ident)
+        h.activate_resource(self.store, rid, ident)
+        with mock.patch.object(h, 'git') as git:
+            h.reconcile_stage(self.store, 4, time.monotonic()+4)
+        git.assert_not_called()
+        self.assertTrue(path.is_dir())
+        self.assertEqual(h._reconciler.resource(self.store, rid)['state'], 'released')
+
+    def test_existing_repository_git_failure_still_retries(self):
+        job = self.job()
+        ident = dict(path=str(self.root/'missing-worktree'), git_root=str(self.root))
+        rid = h.plan_resource(self.store, job, job['latest_run_id'], 'worktree', ident)
+        h.activate_resource(self.store, rid, ident)
+        with mock.patch.object(h, 'git', side_effect=h.HarnessError('git failure')):
+            for _ in range(3):
+                h.reconcile_stage(self.store, 4, time.monotonic()+4)
+        res = h._reconciler.resource(self.store, rid)
+        self.assertEqual((res['state'], res['error']), ('error', 'git failure'))
+
+    def test_old_host_resources_retire_in_regular_cycle_without_local_cleanup(self):
+        from tools import status_line
+        job = self.job(state='review_ready')
+        run_id = job['latest_run_id']
+        error = 'foreign-host coalition'
+        identity = dict(host='old-host', boot='old-boot', coalition=42,
+                        label='harness.'+job['job_id']+'.'+run_id)
+        foreign_label = identity['label']
+        self.launchd.jobs[foreign_label] = {}
+        self.store.patch_run(run_id, coalition=identity)
+        folder = self.root/'same-path'
+        folder.mkdir()
+        for kind in ('coalition', 'temporary', 'workspace', 'worktree', 'supervisor',
+                     'watcher', 'worker', 'check_copy', 'check', 'diagnostic'):
+            ident = identity if kind == 'coalition' else dict(path=str(folder), pid=42)
+            h.plan_resource(self.store, job, run_id, kind, ident, resource_id=kind)
+            state = 'planned' if kind == 'diagnostic' else 'error'
+            self.store.db.execute('UPDATE resources SET state=?,error=?,next_action=? WHERE id=?',
+                                  (state, error, 'kill', kind))
+            self.store.db.execute('INSERT INTO reconcile_failures VALUES(?,?,?,?)',
+                                  (3 if state == 'planned' else 4, kind, 25000, error))
+        self.store.patch(job['job_id'], cleanup=dict(ok=False, reason='정리 실패: '+error))
+        self.assertEqual(status_line.collect()['cleanup_failed'], 1)
+        with mock.patch.object(h.coalition, 'host', return_value='this-host'), \
+                mock.patch.object(h.lc, 'boot_id', return_value='this-boot'), \
+                mock.patch.object(h.coalition, 'pids') as pids, \
+                mock.patch.object(os, 'kill') as kill, mock.patch.object(h, 'git') as git:
+            self.assertEqual(h.reconcile(self.store)['errors'], {})
+            revision = self.store.get(job['job_id'])['revision']
+            self.assertEqual(h.reconcile(self.store)['errors'], {})
+            self.assertEqual(self.store.get(job['job_id'])['revision'], revision)
+        pids.assert_not_called()
+        kill.assert_not_called()
+        git.assert_not_called()
+        self.assertTrue(folder.exists())
+        self.assertIn(foreign_label, self.launchd.jobs)
+        self.assertFalse(self.store.db.execute('SELECT 1 FROM reconcile_failures').fetchone())
+        for res in h.resource_status(self.store, job):
+            self.assertEqual((res['state'], res['error'], res['next_action']), ('released', None, None))
+            self.assertIn('다른 호스트', res['details']['foreign_host_cleanup']['reason'])
+        self.assertEqual(status_line.collect()['cleanup_failed'], 0)
+
+    def test_same_boot_host_rename_does_not_retire_resources(self):
+        job = self.job()
+        ident = dict(host='before-rename', boot='same-boot', coalition=42, label='label')
+        rid = h.plan_resource(self.store, job, job['latest_run_id'], 'coalition', ident)
+        h.activate_resource(self.store, rid, ident)
+        with mock.patch.object(h.coalition, 'host', return_value='after-rename'), \
+                mock.patch.object(h.lc, 'boot_id', return_value='same-boot'), \
+                mock.patch.object(h.coalition, 'pids') as pids, mock.patch.object(os, 'kill') as kill:
+            with self.assertRaisesRegex(OSError, 'foreign-host coalition'):
+                h.reconcile_resource(self.store, rid, time.monotonic()+4)
+        pids.assert_not_called()
+        kill.assert_not_called()
+        self.assertEqual(h._reconciler.resource(self.store, rid)['state'], 'live')
+
+    def test_stage_four_retires_errors_across_many_runs(self):
+        error = 'foreign-host coalition'
+        ident = dict(host='old-host', boot='old-boot', coalition=42, label='old-label')
+        with self.store.transaction():
+            for i in range(54):
+                job = self.job('old-%02d' % i, state='closed')
+                for n in range(11 if i < 40 else 10):
+                    rid = '%s-%02d' % (job['job_id'], n)
+                    kind, identity = ('coalition', ident) if n == 0 else ('worker', dict(pid=42))
+                    self.store.db.execute(
+                        'INSERT INTO resources(id,job_id,kind,identity,owner_run,state,error) VALUES(?,?,?,?,?,?,?)',
+                        (rid, job['job_id'], kind, json.dumps(identity), job['latest_run_id'], 'error', error))
+                    self.store.db.execute('INSERT INTO reconcile_failures VALUES(4,?,?,?)',
+                                          (rid, 25000, error))
+        with mock.patch.object(h.coalition, 'host', return_value='this-host'), \
+                mock.patch.object(h.lc, 'boot_id', return_value='this-boot'), \
+                mock.patch.object(h.coalition, 'pids') as pids, mock.patch.object(os, 'kill') as kill:
+            self.assertEqual(h.reconcile(self.store)['errors'], {})
+        pids.assert_not_called()
+        kill.assert_not_called()
+        self.assertEqual(self.store.db.execute(
+            "SELECT count(*) FROM resources WHERE state='released' AND error IS NULL").fetchone(), (580,))
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM reconcile_failures').fetchone(), (0,))
+
+    def test_foreign_previous_run_does_not_retire_current_live_resources(self):
+        job = self.job(state='running')
+        run_id = job['latest_run_id']
+        ident = dict(host='this-host', boot='this-boot', coalition=42, label='local-label')
+        self.store.patch_run(run_id, coalition=ident)
+        local = h.plan_resource(self.store, job, run_id, 'coalition', ident)
+        h.activate_resource(self.store, local, ident)
+        old_ident = dict(ident, host='old-host', boot='old-boot')
+        self.store.put_run(dict(run_id='old-run', job_id=job['job_id'], sequence=2, coalition=old_ident))
+        old = h.plan_resource(self.store, job, 'old-run', 'worker', dict(pid=42))
+        h.activate_resource(self.store, old, dict(pid=42))
+        with mock.patch.object(h.coalition, 'host', return_value='this-host'), \
+                mock.patch.object(h.lc, 'boot_id', return_value='this-boot'), \
+                mock.patch.object(h, 'same_process', return_value=True), \
+                mock.patch.object(h.coalition, 'reap') as reap:
+            self.assertEqual(h.reconcile(self.store)['errors'], {})
+        reap.assert_not_called()
+        self.assertEqual(self.store.get(job['job_id'])['state'], 'running')
+        self.assertEqual(h._reconciler.resource(self.store, local)['state'], 'live')
+        self.assertEqual(h._reconciler.resource(self.store, old)['state'], 'released')
+
     def test_planned_process_matches_exact_job_run_and_watcher_tokens(self):
         job=self.job(state='running')
         rid=h.plan_resource(self.store,job,job['latest_run_id'],'watcher',resource_id='watcher-token')
@@ -580,7 +728,7 @@ class ReconcileTests(unittest.TestCase):
 
     def test_planned_child_is_found_under_recorded_watcher(self):
         job=self.job(state='running')
-        self.store.patch_run(job['latest_run_id'],coalition=dict(host='host',boot='boot',coalition=42))
+        self.store.patch_run(job['latest_run_id'],coalition=dict(host=h.coalition.host(),boot='boot',coalition=42))
         watcher=h.plan_resource(self.store,job,job['latest_run_id'],'watcher')
         h.activate_resource(self.store,watcher,dict(pid=101,birth=[1,2],pgid=101))
         rid=h.plan_resource(self.store,job,job['latest_run_id'],'check',details={'watcher':watcher})

@@ -43,7 +43,9 @@ def entry(text):
 
 class MigrationTests(unittest.TestCase):
     def setUp(self):
-        temp=tempfile.TemporaryDirectory(dir=ROOT,prefix='.migration-test-')
+        scratch = ROOT / '.harness-tmp'
+        scratch.mkdir(exist_ok=True)
+        temp=tempfile.TemporaryDirectory(dir=scratch,prefix='.migration-test-')
         self.addCleanup(temp.cleanup)
         self.base=Path(temp.name);self.root=self.base/'state';self.root.mkdir()
         self.target=self.base/'target';self.target.mkdir()
@@ -51,6 +53,9 @@ class MigrationTests(unittest.TestCase):
                               CLAUDE_CODE_SESSION_ID='migration-tests',CLAUDE_PID=str(os.getpid()))
         patch.start();self.addCleanup(patch.stop)
         boot=mock.patch.object(h.lc,"boot_id",return_value="fixture-boot");boot.start();self.addCleanup(boot.stop)
+        launch = mock.patch.object(h.coalition, 'launchctl', return_value=
+                                   subprocess.CompletedProcess([], 0, 'PID\tStatus\tLabel\n', ''))
+        launch.start();self.addCleanup(launch.stop)
         with connection(self.root/'harness.sqlite3') as db:
             db.executescript('CREATE TABLE jobs(job_id TEXT PRIMARY KEY,state TEXT NOT NULL,created REAL NOT NULL,updated REAL NOT NULL,instruction_hash TEXT NOT NULL,data TEXT NOT NULL); CREATE TABLE runs(run_id TEXT PRIMARY KEY,job_id TEXT NOT NULL REFERENCES jobs(job_id),sequence INTEGER NOT NULL,data TEXT NOT NULL,UNIQUE(job_id,sequence));')
 
@@ -422,6 +427,28 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(h.HarnessError) as caught:self.migrate(restore=backup,wait_seconds=0)
         self.assertEqual(caught.exception.code,3)
         self.assertEqual(store.get('a'*32)['state'],'review_ready')
+
+    def test_restore_ignores_foreign_coalition_but_blocks_local_members(self):
+        job = self.job(state='awaiting_resume', reason='questions')
+        self.migrate()
+        backup = next((self.root/'backups').glob('*.sqlite3'))
+        local = dict(host='local-test', boot='fixture-boot', coalition=42, label='label')
+        foreign = dict(local, host='foreign-test', boot='foreign-boot')
+        with connection(self.root/'harness.sqlite3') as db:
+            for rid, identity in (('local', local), ('foreign', foreign)):
+                db.execute('INSERT INTO resources(id,job_id,kind,identity,owner_run,state) VALUES(?,?,?,?,?,?)',
+                           (rid, job['job_id'], 'coalition', json.dumps(identity), job['latest_run_id'], 'error'))
+        def live(identity):
+            return [42] if h.coalition.current(identity) else []
+        with mock.patch.object(h.coalition, 'host', return_value='local-test'):
+            with mock.patch.object(h.coalition, 'members', side_effect=live):
+                with self.assertRaises(h.HarnessError) as caught:
+                    self.migrate(restore=backup, wait_seconds=0)
+                self.assertEqual(caught.exception.code, 3)
+            with mock.patch.object(h.coalition, 'pids', return_value=[]) as pids:
+                self.assertEqual(self.migrate(restore=backup, wait_seconds=0), 0)
+                self.assertEqual(pids.call_count, 2)
+        self.assertEqual(self.rows()[0]['state'], 'awaiting_resume')
 
     def test_pending_remote_start_blocks_and_remote_admission_uses_gate(self):
         self.job();store=h.Store();self.addCleanup(store.db.close)

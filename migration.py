@@ -134,7 +134,8 @@ def busy(db):
             if not raw:continue
             ident=json.loads(raw)
             if kind=='coalition':
-                if h.coalition.members(ident):reasons.append('coalition')
+                if not h.coalition.foreign(ident) and h.coalition.members(ident):
+                    reasons.append('coalition')
             elif kind in ('supervisor','watcher','worker','check','diagnostic'):
                 identities.append(ident)
     for ident in identities:

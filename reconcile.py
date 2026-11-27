@@ -119,13 +119,17 @@ def resource_status(store, job):
     return items
 
 
-def cleanup_status(store, job):
-    failures = store.db.execute('SELECT item,error FROM reconcile_failures WHERE failures>=3').fetchall()
+def cleanup_failure_status(store, job):
+    failures = store.db.execute(
+        'SELECT item,error FROM reconcile_failures WHERE failures>=3 ORDER BY stage,item').fetchall()
     ids = {r[0] for r in store.db.execute('SELECT id FROM resources WHERE job_id=?', (job['job_id'],))}
     errors = [e for i,e in failures if i in (job['job_id'], 'baseline:'+job['job_id']) or i in ids]
     if errors:
         return dict(ok=False, reason='정리 실패: ' + '; '.join(errors), retained=bool(job.get('work_dir')))
-    return job.get('cleanup')
+
+
+def cleanup_status(store, job):
+    return cleanup_failure_status(store, job) or job.get('cleanup')
 
 
 def wake_reconciler(store=None):
@@ -160,9 +164,10 @@ def supervisor_failed(store, job, error):
                          ('retained_for_resume' if state=='awaiting_continue' else 'live', job['job_id']))
 
 
-def reconcile_items(store, stage, items, attempt, deadline):
+def reconcile_items(store, stage, items, attempt, deadline, *, cursor_stage=None):
     items = sorted(set(items))
-    old = store.db.execute('SELECT item FROM reconcile_cursor WHERE stage=?', (stage,)).fetchone()
+    cursor_stage = stage if cursor_stage is None else cursor_stage
+    old = store.db.execute('SELECT item FROM reconcile_cursor WHERE stage=?', (cursor_stage,)).fetchone()
     cursor = old[0] if old else ''
     items = [i for i in items if i > cursor] + [i for i in items if i <= cursor]
     done = []
@@ -172,7 +177,7 @@ def reconcile_items(store, stage, items, attempt, deadline):
         # Record the attempt before potentially blocking work. A killed collector
         # still advances and counts that interrupted attempt as a failure.
         with store.transaction():
-            store.db.execute('INSERT OR REPLACE INTO reconcile_cursor(stage,item) VALUES(?,?)', (stage,item))
+            store.db.execute('INSERT OR REPLACE INTO reconcile_cursor(stage,item) VALUES(?,?)', (cursor_stage,item))
             store.db.execute('''INSERT INTO reconcile_failures(stage,item,failures,error) VALUES(?,?,1,?)
                 ON CONFLICT(stage,item) DO UPDATE SET failures=failures+1,error=excluded.error''',
                 (stage,item,'정리 시도 중단'))
@@ -195,7 +200,7 @@ def reconcile_items(store, stage, items, attempt, deadline):
                 if job_id:
                     job = store.get(job_id)
                     status = cleanup_status(store,job)
-                    if status and '정리 실패' in status.get('reason',''):
+                    if status != job.get('cleanup'):
                         store.patch(job_id,cleanup=status)
             if isinstance(exc, ReconcileBudget):
                 break
@@ -208,7 +213,9 @@ def reconcile_items(store, stage, items, attempt, deadline):
                     job = store.get(item[len('baseline:'):])
                     if (job.get('baseline_pruned') and
                             (job.get('cleanup') or {}).get('reason','').startswith('정리 실패: ')):
-                        store.patch(job['job_id'],cleanup=dict(ok=True,retained=False))
+                        status = cleanup_failure_status(store, job) or dict(ok=True,retained=False)
+                        if status != job.get('cleanup'):
+                            store.patch(job['job_id'],cleanup=status)
             done.append(item)
     return done
 
@@ -298,9 +305,57 @@ def run_finished(store, res):
     return job['latest_run_id']!=res['owner_run'] or job['state'] not in ('queued','running')
 
 
+def foreign_run(store, run_id):
+    if not run_id:
+        return False
+    row = store.db.execute("SELECT json_extract(data,'$.coalition') FROM runs WHERE run_id=?",
+                           (run_id,)).fetchone()
+    identity = json.loads(row[0]) if row and row[0] else {}
+    known = bool(identity.get('host') and identity.get('boot'))
+    if known and not h.coalition.foreign(identity):
+        return False
+    for rid, in store.db.execute(
+            "SELECT id FROM resources WHERE owner_run=? AND kind='coalition'", (run_id,)):
+        identity = resource(store, rid)['identity'] or {}
+        if identity.get('host') and identity.get('boot'):
+            if not h.coalition.foreign(identity):
+                return False
+            known = True
+    return known
+
+
+def retire_foreign_resources(store, res):
+    job_id, run_id = res['job_id'], res['owner_run']
+    if not foreign_run(store, run_id):
+        return False
+    reason = dict(run_id=run_id, reason='다른 호스트 기록이라 이 기기에서 정리하지 않음')
+    with store.transaction():
+        store.db.execute("""DELETE FROM reconcile_failures WHERE stage IN (3,4) AND item IN
+                         (SELECT id FROM resources WHERE job_id=? AND owner_run=?)""",
+                         (job_id, run_id))
+        store.db.execute("""UPDATE resources SET state='released',error=NULL,next_action=NULL,
+                         details=json_set(details,'$.foreign_host_cleanup',json(?))
+                         WHERE job_id=? AND owner_run=? AND state!='released'""",
+                         (json.dumps(reason), job_id, run_id))
+        job = store.get(job_id)
+        previous = job.get('cleanup') or {}
+        remaining = store.db.execute("""SELECT 1 FROM resources WHERE job_id=?
+                         AND state NOT IN ('released','retained_for_resume') LIMIT 1""", (job_id,)).fetchone()
+        complete = not remaining and job['state'] not in ('queued','running')
+        if complete or 'foreign-host coalition' in (previous.get('reason') or ''):
+            retained = job['state'] in h.RESUMABLE
+            status = cleanup_failure_status(store, job)
+            if status is None:
+                status = (dict(ok=True, retained=retained) if complete else
+                          dict(ok=False, pending=True, retained=retained, reason='정리 대기'))
+            if status != previous:
+                store.patch(job_id, cleanup=status)
+    return True
+
+
 def reconcile_planned(store, rid, deadline):
     res=resource(store,rid)
-    if res['state']!='planned':
+    if res['state']!='planned' or retire_foreign_resources(store, res):
         return
     ident=res['identity'] or {}
     if res['kind'] in ('temporary','workspace','check_copy'):
@@ -380,6 +435,8 @@ def reconcile_running(store, job_id, deadline):
     job=store.get(job_id)
     if job['state']!='running' or h.same_process(job.get('supervisor')):
         return
+    if foreign_run(store, job['latest_run_id']):
+        return
     if not reap_run(store,job['latest_run_id'],deadline):
         return
     run=store.run(job['latest_run_id'])
@@ -440,6 +497,8 @@ def reconcile_queued(store, job_id, deadline):
         job=store.get(job_id)
         if job['state']!='queued' or h.same_process(job.get('supervisor')):
             return
+        if foreign_run(store, job['latest_run_id']):
+            return
         if h.launched_pid(h.supervisor_label(job)):
             return  # submit succeeded but self-publication has not finished
         # A former queued supervisor may have left descendants as it died.
@@ -453,7 +512,7 @@ def reconcile_queued(store, job_id, deadline):
 
 def reconcile_resource(store, rid, deadline):
     res=resource(store,rid)
-    if res['state']=='released' or not run_finished(store,res):
+    if res['state']=='released' or retire_foreign_resources(store, res) or not run_finished(store,res):
         return
     job=store.get(res['job_id'])
     ident=res['identity'] or {}
@@ -477,9 +536,7 @@ def reconcile_resource(store, rid, deadline):
         resource_state(store,rid,'released')
         return
     if res['kind']=='worktree':
-        if Path(ident['path']).exists():
-            verify_workspace_evidence(job)
-        release_worktree(job,ident)
+        release_worktree(job,ident,verify_existing=True)
     else:
         path=Path(ident['path'])
         if path.exists() or path.is_symlink():
@@ -522,16 +579,24 @@ def verify_workspace_evidence(job):
         raise OSError(str(exc)) from exc
 
 
-def release_worktree(job, ident):
+def release_worktree(job, ident, *, verify_existing=False):
     root=ident.get('git_root') or job.get('git_root')
+    if root:
+        root=Path(root)
+        try:
+            root.stat()
+        except FileNotFoundError:
+            return  # No repository remains to hold this registration.
+    if verify_existing and Path(ident['path']).exists():
+        verify_workspace_evidence(job)
     if not root:
         return
     path=ident['path']
-    result=h.git(Path(root),'worktree','list','--porcelain','-z')
+    result=h.git(root,'worktree','list','--porcelain','-z')
     registered=[v[len(b'worktree '):].decode() for v in result.stdout.split(b'\0') if v.startswith(b'worktree ')]
     if path in registered:
         # Explicit path removes only this job's registration; never global prune.
-        h.git(Path(root),'worktree','remove','--force','--force',path)
+        h.git(root,'worktree','remove','--force','--force',path)
 
 
 def registered_runs(store):
@@ -552,6 +617,8 @@ def reconcile_registration(store, label, owner):
     job_id,run_id=owner
     job=store.get(job_id)
     if job.get('remote_managed') or (job['latest_run_id']==run_id and job['state'] in ('queued','running')):
+        return
+    if foreign_run(store, run_id):
         return
     # finish publishes execution evidence after the state transition. Let that
     # exact supervisor finish before removing its launchd registration.
@@ -575,20 +642,27 @@ def reconcile_stage(store, stage, deadline):
         items=[r[0] for r in store.db.execute('SELECT id FROM resources WHERE '+query)]
         fn=reconcile_planned if stage==3 else reconcile_resource
         if stage==4:
+            # Keep baseline progress independent of resource and launchd IDs.
+            baseline_deadline=min(deadline,time.monotonic()+1)
             baselines=retention.candidates(store,deadline)
+            def prune(key,end):
+                result=retention.prune_baseline(store,key[len('baseline:'):],end)
+                if result['status']=='error':
+                    raise h.HarnessError(result['reason'])
+            pruned=reconcile_items(store,stage,baselines,prune,baseline_deadline,
+                                   cursor_stage=retention.BASELINE_CURSOR_STAGE)
+            if time.monotonic()>=deadline:
+                return pruned
+            if getattr(store,'reconciling',False):
+                signal.setitimer(signal.ITIMER_REAL,max(.001,deadline-time.monotonic()))
             registrations=registered_runs(store)
             items+=list(registrations)
-            items+=baselines
             def attempt(key,end):
-                if key.startswith('baseline:'):
-                    result=retention.prune_baseline(store,key[len('baseline:'):],end)
-                    if result['status']=='error':
-                        raise h.HarnessError(result['reason'])
-                elif key in registrations:
+                if key in registrations:
                     reconcile_registration(store,key,registrations[key])
                 else:
                     fn(store,key,end)
-            return reconcile_items(store,stage,items,attempt,deadline)
+            return pruned+reconcile_items(store,stage,items,attempt,deadline)
         return reconcile_items(store,stage,items,lambda key,end:fn(store,key,end),deadline)
     if stage==5:
         items=[j['job_id'] for j in store.jobs() if j['state'] not in h.TERMINAL and not j.get('remote_managed')]

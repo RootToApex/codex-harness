@@ -43,6 +43,13 @@ def current(record):
     return record['boot'] == lc.boot_id()
 
 
+def foreign(record):
+    recorded_host, recorded_boot = record.get('host'), record.get('boot')
+    # A hostname can change while its processes and boot session are still live.
+    return bool(recorded_host and recorded_boot and
+                recorded_host != host() and recorded_boot != lc.boot_id())
+
+
 def pids():
     lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
     count = lib.proc_listallpids(None, 0)

@@ -8,6 +8,7 @@ import time
 
 h = None  # Bound by harness, also when it is executed as __main__.
 BASELINE_LIMIT = 50
+BASELINE_CURSOR_STAGE = -4
 
 
 def check_deadline(deadline):
@@ -17,7 +18,8 @@ def check_deadline(deadline):
 
 def candidates(store, deadline):
     check_deadline(deadline)
-    cursor = store.db.execute('SELECT item FROM reconcile_cursor WHERE stage=4').fetchone()
+    cursor = store.db.execute('SELECT item FROM reconcile_cursor WHERE stage=?',
+                              (BASELINE_CURSOR_STAGE,)).fetchone()
     cursor = cursor[0] if cursor else ''
     states = sorted(h.TERMINAL)
     return ['baseline:'+row[0] for row in store.db.execute(
