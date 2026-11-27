@@ -62,6 +62,36 @@ class ApplyV2Tests(unittest.TestCase):
         path=self.store.db.execute('SELECT journal_path FROM apply_attempts ORDER BY rowid DESC LIMIT 1').fetchone()[0]
         return h.read_json(path)
 
+    def test_review_ready_job_with_old_device_applies_and_writes_new_identity(self):
+        info = self.target.stat()
+        self.store.patch(self.job_id, target_identity=[info.st_dev + 1, info.st_ino])
+        result, code = self.apply()
+        self.assertEqual((code, result['state']), (0, 'applied'))
+        self.assertEqual((self.target/'a').read_text(), 'after')
+        self.assertEqual(self.journal()['target_identity'], h.directory_identity(self.target))
+        self.assertIn('volume_uuid', self.journal()['target_identity'])
+
+    def test_replaced_target_with_old_device_is_refused_before_apply(self):
+        info = self.target.stat()
+        self.store.patch(self.job_id, target_identity=[info.st_dev + 1, info.st_ino])
+        self.target.rename(self.base/'original-target')
+        self.target.mkdir()
+        (self.target/'a').write_text('before')
+        result, code = self.apply()
+        self.assertEqual((code, result['reason']), (4, '대상 디렉터리 교체 감지'))
+        self.assertEqual((self.target/'a').read_text(), 'before')
+
+    def test_reconcile_finishes_an_old_journal_with_a_different_device(self):
+        with mock.patch.object(h.apply_v2, 'checkpoint', side_effect=self.stop_at('after_rename')):
+            with self.assertRaises(SystemExit):
+                self.apply()
+        journal = self.journal()
+        info = self.target.stat()
+        journal['target_identity'] = [info.st_dev + 1, info.st_ino]
+        h.apply_v2.save(journal)
+        self.assertEqual(self.collect()['state'], 'applied')
+        self.assertEqual((self.target/'a').read_text(), 'after')
+
     def test_real_apfs_swap_preserves_original_inode_and_full_journal(self):
         self.assertEqual(subprocess.run(['/bin/df','-T','apfs',str(self.base)],capture_output=True).returncode,0)
         inode=(self.target/'a').stat().st_ino

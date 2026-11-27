@@ -132,8 +132,8 @@ def exclude_held(j):
 def create_journal(store, job, token, records, options):
     bundle = h.checked_bundle(job)
     root = Path(job['target_dir'])
-    if h.directory_identity(root) != job['target_identity']:
-        raise h.HarnessError('대상 디렉터리 교체 감지', 4, job['job_id'])
+    target_identity = h.check_directory_identity(root, job['target_identity'],
+                                                 job_id=job['job_id'], record_current=True)
     preflight(root, bundle['entries'])
     row = store.db.execute('SELECT lineage_id,origin_state,attempt_start_state,direction,journal_path '
                            'FROM apply_attempts WHERE attempt_id=?', (token['attempt_id'],)).fetchone()
@@ -144,7 +144,7 @@ def create_journal(store, job, token, records, options):
              attempt_start_state=json.loads(row[2]), direction=row[3], journal_path=row[4],
              approved=not options.get('direction'), legacy_suspect=False,
              bundle_hash=job['change_hash'], file_count=len(bundle['entries']), target_dir=str(root),
-             target_identity=job['target_identity'], held_root=str(held), created_parents=[],
+             target_identity=target_identity, held_root=str(held), created_parents=[],
              verification=records, disposition=options, files=[],
              legacy_readonly=bool(job.get('legacy_suspect') and job['state']=='apply_interrupted' and not options.get('direction')))
     if old:
@@ -368,9 +368,11 @@ def run_file(store, j, f, e):
 
 def run(store, job, j, bundle):
     try:
-        same_target = h.directory_identity(j['target_dir']) == j['target_identity']
+        h.check_directory_identity(j['target_dir'], j['target_identity'])
     except (OSError, h.HarnessError):
         same_target = False
+    else:
+        same_target = True
     if not same_target:
         for f in j['files']:
             conflict(j, f, error='대상 디렉터리 교체 감지')

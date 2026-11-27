@@ -1,5 +1,6 @@
 """Bounded, restartable reconciliation. Called only by harness.reconcile."""
 import contextlib
+import ctypes
 import faulthandler
 import json
 import os
@@ -7,6 +8,8 @@ from pathlib import Path
 import shlex
 import signal
 import stat
+import struct
+import sys
 import time
 import uuid
 import retention
@@ -263,14 +266,77 @@ def remove_tree_incremental(path, deadline):
         os.close(parent)
 
 
-def folder_identity(path):
-    path = Path(path)
-    if path.is_symlink():
+class _DarwinStatfs(ctypes.Structure):
+    # Darwin statfs with 64-bit inodes (sys/mount.h).
+    _fields_ = [
+        ('block_size', ctypes.c_uint32),
+        ('io_size', ctypes.c_int32),
+        ('counts', ctypes.c_uint64 * 5),
+        ('fsid', ctypes.c_int32 * 2),
+        ('owner', ctypes.c_uint32),
+        ('fs_type', ctypes.c_uint32),
+        ('flags', ctypes.c_uint32),
+        ('subtype', ctypes.c_uint32),
+        ('fs_name', ctypes.c_char * 16),
+        ('mountpoint', ctypes.c_char * 1024),
+        ('source', ctypes.c_char * 1024),
+        ('extended_flags_and_reserved', ctypes.c_uint32 * 8),
+    ]
+
+
+def _volume_uuid(path):
+    if sys.platform != 'darwin':
+        raise OSError('폴더 볼륨 UUID 확인 미지원: ' + str(path))
+    lib = ctypes.CDLL(None, use_errno=True)
+    statfs = getattr(lib, 'statfs$INODE64', lib.statfs)
+    mount = _DarwinStatfs()
+    if statfs(os.fsencode(path), ctypes.byref(mount)):
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number), str(path))
+
+    # sys/attr.h requires ATTR_VOL_INFO alongside ATTR_VOL_UUID at the volume root.
+    attrs = struct.pack('=HH5I', 5, 0, 0, 0x80000000 | 0x00040000, 0, 0, 0)
+    layout = struct.Struct('=I16s')
+    result = ctypes.create_string_buffer(layout.size)
+    nofollow = ctypes.c_ulong(1)  # FSOPT_NOFOLLOW
+    if lib.getattrlist(mount.mountpoint, attrs, result, ctypes.c_size_t(layout.size), nofollow):
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number), str(path))
+    length, value = layout.unpack(result.raw)
+    if length != layout.size or not any(value):
+        raise OSError('폴더 볼륨 UUID 확인 실패: ' + str(path))
+    return value.hex()
+
+
+def folder_identity_record(path, info):
+    volume = _volume_uuid(path)
+    # The stat and the volume lookup must describe the same folder in this run.
+    current = path.lstat()
+    if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+        raise OSError('식별 중 폴더 교체: ' + str(path))
+    return dict(path=str(path), inode=info.st_ino, volume_uuid=volume)
+
+
+def folder_identity_matches(path, info, record):
+    if not isinstance(record, dict) or record.get('path') != str(path) or record.get('inode') != info.st_ino:
+        return False
+    if 'volume_uuid' in record:
+        return record['volume_uuid'] == folder_identity_record(path, info)['volume_uuid']
+    return 'device' in record  # Old records have no stable volume identifier.
+
+
+def _folder_stat(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
         raise OSError('자원 폴더 링크 거부')
-    info = path.stat()
     if not stat.S_ISDIR(info.st_mode):
         raise OSError('자원 폴더 형식 불일치')
-    return dict(path=str(path), device=info.st_dev, inode=info.st_ino)
+    return info
+
+
+def folder_identity(path):
+    path = Path(path)
+    return folder_identity_record(path, _folder_stat(path))
 
 
 def evidence_first(store, res):
@@ -540,8 +606,7 @@ def reconcile_resource(store, rid, deadline):
     else:
         path=Path(ident['path'])
         if path.exists() or path.is_symlink():
-            actual=folder_identity(path)
-            if any(ident.get(k)!=actual[k] for k in ('device','inode')):
+            if not folder_identity_matches(path,_folder_stat(path),ident):
                 raise OSError('자원 폴더 식별 불일치')
             if res['kind']=='workspace':
                 verify_workspace_evidence(job)

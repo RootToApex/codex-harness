@@ -383,6 +383,28 @@ class HarnessTests(unittest.TestCase):
         self.assertIn('보고 v2', records[-1]['prompt'])
         self.assertFalse((self.state / 'work' / job).exists())
 
+    def test_resume_and_cleanup_legacy_folder_records_with_an_old_device(self):
+        job = self.start('question')
+        first = self.wait(job)
+        self.assertEqual(first['state'], 'awaiting_input', first)
+        target_info = self.target.stat()
+        owner = self.state / 'work' / job
+        owner_info = owner.stat()
+        identity = dict(path=str(owner), device=owner_info.st_dev + 1, inode=owner_info.st_ino)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with contextlib.closing(h.Store().db) as db:
+                db.execute("UPDATE jobs SET data=json_set(data,'$.target_identity',json(?)) WHERE job_id=?",
+                           (json.dumps([target_info.st_dev + 1, target_info.st_ino]), job))
+                db.execute("UPDATE resources SET identity=? WHERE job_id=? AND kind='workspace'",
+                           (json.dumps(identity), job))
+        answer = self.base / 'answer.txt'
+        answer.write_text('예, 진행합니다')
+        self.cli('resume', job, '--input', str(answer))
+        second = self.wait(job)
+        self.assertEqual(second['state'], 'review_ready', second)
+        self.assertEqual(first['thread_id'], second['thread_id'])
+        self.assertFalse(owner.exists())
+
     def test_partial_review_apply_cleanup_and_resume_rejected(self):
         job = self.start('partial')
         result = self.wait(job)

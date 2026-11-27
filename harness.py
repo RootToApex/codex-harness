@@ -460,17 +460,21 @@ def toml(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def tmp_identity(path):
+def _tmp_stat(path):
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise HarnessError('임시 폴더 소유/형식/권한 불일치')
-    return {'path': str(path), 'device': info.st_dev, 'inode': info.st_ino}
+    return info
+
+
+def tmp_identity(path):
+    return folder_identity_record(path, _tmp_stat(path))
 
 
 def create_run_tmp(job_id):
     base = Path(os.environ.get('HARNESS_TMP_BASE', '/private/tmp')).resolve(strict=True)
     path = Path(tempfile.mkdtemp(prefix='codex-harness-' + job_id[:8] + '-', dir=str(base)))
-    tmp_identity(path)  # mkdtemp creates 0700; verify immediately without following links.
+    _tmp_stat(path)  # mkdtemp creates 0700; verify immediately without following links.
     return path
 
 
@@ -479,10 +483,10 @@ def remove_run_tmp(record, job_id):
     if not path.is_absolute() or not path.name.startswith('codex-harness-' + job_id[:8] + '-'):
         raise HarnessError('임시 폴더 경로 불일치')
     try:
-        identity = tmp_identity(path)
+        observed = _tmp_stat(path)
     except FileNotFoundError:
         return
-    if identity != {key: record[key] for key in ('path', 'device', 'inode')}:
+    if not folder_identity_matches(path, observed, record):
         raise HarnessError('임시 폴더 식별 불일치')
     # Pin the parent and compare the final component before rmtree. Its symlink
     # attack resistant implementation opens children without following links.
@@ -492,7 +496,7 @@ def remove_run_tmp(record, job_id):
         fd = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, fd)
         current = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
-        if (current.st_dev, current.st_ino) != (record['device'], record['inode']):
+        if (current.st_dev, current.st_ino) != (observed.st_dev, observed.st_ino):
             raise HarnessError('임시 폴더 교체 감지')
         # rmtree itself checks/open-pins the root and refuses a replacement link.
         # Avoid its dir_fd keyword (only available starting with Python 3.11).
@@ -505,8 +509,9 @@ def allocate_run_tmp(store, job, run, kind):
     rid = plan_resource(store, job, run['run_id'], 'temporary', {'path': str(path)},
                         details={'purpose': kind, 'raw': run['artifact_dir']})
     path.mkdir(mode=0o700)
-    record = dict(tmp_identity(path), kind=kind, resource_id=rid)
-    activate_resource(store, rid, tmp_identity(path))
+    identity = tmp_identity(path)
+    record = dict(identity, kind=kind, resource_id=rid)
+    activate_resource(store, rid, identity)
     latest = store.run(run['run_id'])
     store.patch_run(run['run_id'], temporary_dirs=latest.get('temporary_dirs', []) + [record])
     return path
@@ -1012,8 +1017,7 @@ def prepare_write_parents(work, ins):
 def prepare(store, job):
     ins = job['instruction']
     target = Path(ins['target_dir'])
-    if directory_identity(target) != job['target_identity']:
-        raise HarnessError('대상 디렉터리 교체 감지', 4)
+    check_directory_identity(target, job['target_identity'])
     scopes = ins['read_scope'] + ins['write_scope']
     baseline = snapshot(target, scopes)
     excluded_secrets = sorted(p for p, e in baseline.items() if e['kind'] == 'forbidden')
@@ -2563,12 +2567,27 @@ def current_entry(root, rel):
     return read_entry(root, rel)
 
 
-def directory_identity(path):
-    path = Path(path)
+def _directory_stat(path):
     if path.resolve() != path or path.is_symlink():
         raise HarnessError('대상 실제 경로 변경', 4)
-    info = path.stat()
-    return [info.st_dev, info.st_ino]
+    return path.stat()
+
+
+def directory_identity(path):
+    path = Path(path)
+    return folder_identity_record(path, _directory_stat(path))
+
+
+def check_directory_identity(path, record, *, job_id=None, record_current=False):
+    path = Path(path)
+    info = _directory_stat(path)
+    if isinstance(record, list) and len(record) == 2:
+        # The old target format stored the path separately in the job or journal.
+        record = dict(path=str(path), device=record[0], inode=record[1])
+    if not folder_identity_matches(path, info, record):
+        raise HarnessError('대상 디렉터리 교체 감지', 4, job_id)
+    if record_current:
+        return record if 'volume_uuid' in record else folder_identity_record(path, info)
 
 
 def apply_job(store, job_id, reviewed_hash, verification, *, partial=False, remaining=None, note=None, keep_current=False, ack_files=None, **request):
@@ -2887,7 +2906,8 @@ _reconciler.h = sys.modules[__name__]
 from reconcile import (ReconcileBudget, command_timeout, reconcile_budget, plan_resource,
                        activate_resource, resource_status, cleanup_status, wake_reconciler,
                        materialize_raw, supervisor_failed, reconcile_items, remove_tree_incremental,
-                       folder_identity, reconcile_planned, reconcile_resource, reconcile_running,
+                       folder_identity, folder_identity_record, folder_identity_matches,
+                       reconcile_planned, reconcile_resource, reconcile_running,
                        reconcile_queued, reconcile_stage, reconcile)
 
 

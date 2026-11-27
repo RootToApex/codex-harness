@@ -542,6 +542,42 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(value['release_when'],'처분되면 삭제')
         self.assertEqual(value['responsible']['kind'],'owner')
 
+    def test_retries_workspace_identity_errors_with_old_and_new_records(self):
+        cases = ('old', 'new', 'missing', 'replaced')
+        ids = {}
+        for name in cases:
+            job = self.job(name, state='review_ready' if name == 'old' else 'closed')
+            path = self.root / name
+            path.mkdir()
+            info = path.stat()
+            identity = (h.folder_identity(path) if name == 'new' else
+                        dict(path=str(path), device=info.st_dev + 1, inode=info.st_ino))
+            self.store.patch(name, work_dir=str(path/'tree'))
+            rid = h.plan_resource(self.store, job, job['latest_run_id'], 'workspace', identity)
+            ids[name] = rid
+            self.store.db.execute("UPDATE resources SET state='error',error=? WHERE id=?",
+                                  ('자원 폴더 식별 불일치', rid))
+            self.store.db.execute('INSERT INTO reconcile_failures VALUES(4,?,3,?)',
+                                  (rid, '자원 폴더 식별 불일치'))
+            if name == 'missing':
+                path.rmdir()
+            if name == 'replaced':
+                path.rename(self.root/'original-workspace')
+                path.mkdir()
+        with mock.patch.object(h._reconciler, 'verify_workspace_evidence'):
+            h.reconcile_stage(self.store, 4, time.monotonic()+4)
+        for name in cases:
+            with self.subTest(name=name):
+                replaced = name == 'replaced'
+                state, error = self.store.db.execute(
+                    'SELECT state,error FROM resources WHERE id=?', (ids[name],)).fetchone()
+                failure = self.store.db.execute(
+                    'SELECT failures FROM reconcile_failures WHERE stage=4 AND item=?', (ids[name],)).fetchone()
+                self.assertEqual((state, error), ('error', '자원 폴더 식별 불일치') if replaced else ('released', None))
+                self.assertEqual(failure, (4,) if replaced else None)
+                self.assertEqual((self.root/name).exists(), replaced)
+        self.assertEqual(self.store.get('old')['state'], 'review_ready')
+
     def test_missing_worktree_folder_releases_only_owned_registration(self):
         job=self.job(); path=self.root/'missing'
         ident=dict(path=str(path),git_root=str(self.root))
