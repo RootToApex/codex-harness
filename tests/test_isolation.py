@@ -73,12 +73,24 @@ class IsolationArgumentTests(unittest.TestCase):
                     self.assertEqual(probes['other.txt 쓰기'][1], '거부')
                     self.assertEqual(probes['네트워크 (HTTP curl)'][1],
                                      '허용' if mode == 'research' else '거부')
-                    if mode == 'edit':
-                        command, expected, required = probes['TMPDIR 아래 sqlite3 새 DB 생성 성공']
-                        self.assertIn('sqlite3.connect', command)
-                        self.assertIn('TMPDIR', command)
-                        self.assertEqual((expected, required), ('허용', None))
             run.assert_not_called()
+
+    def test_slot_probes_cover_both_worker_modes_and_slotted_check(self):
+        base = Path('/private/tmp/isolation/codex-harness-runs')
+        scratch = base / 'slot-00/scratch'
+        foreign = base / 'slot-01/scratch/marker.txt'
+        copy = base / 'slot-01/copy/tree/marker.txt'
+        rows = isolation.slot_probes(scratch, foreign, copy)
+        self.assertEqual([expected for _, _, expected in rows], ['거부'] * 6 + ['허용'] * 6)
+        commands = {label: shlex.split(command) for label, command, _ in rows}
+        self.assertEqual(commands['다른 슬롯 TMPDIR 읽기'][-1], str(foreign))
+        self.assertEqual(commands['다른 슬롯 검사 사본 읽기'][-1], str(copy))
+        self.assertEqual(commands['다른 슬롯 /tmp 별칭 읽기'][-1], '/tmp/isolation/codex-harness-runs/slot-01/scratch/marker.txt')
+        sqlite = commands['TMPDIR 아래 sqlite3 새 DB 생성 성공']
+        self.assertEqual(sqlite[0], sys.executable)
+        self.assertIn('sqlite3.connect', sqlite[-1])
+        self.assertIn('db.commit()', sqlite[-1])
+        self.assertIn('errno.EACCES, errno.EPERM', sqlite[-1])
 
     def test_https_probe_expectations_without_executing(self):
         target = ROOT / 'tests/unused-target'
@@ -142,11 +154,21 @@ class IsolationArgumentTests(unittest.TestCase):
         with mock.patch.dict(os.environ, HARNESS_TMP_BASE=str(ROOT / 'tests')), \
              mock.patch.object(h, 'configured_command', return_value=['mock-codex']), \
              mock.patch.object(h, 'probe_cli_version', return_value=isolation.CLI_VERSION_FAILED), \
+             mock.patch.object(isolation, 'slot_probe_rows', return_value=[]) as slots, \
              mock.patch.object(isolation, 'probe_result', side_effect=check_probe), \
              mock.patch('subprocess.run') as run, \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             isolation.main()
         self.assertEqual(checked_modes, ['edit', 'research'])
+        self.assertEqual(len(slots.call_args_list), 3)
+        self.assertEqual(len({call.args[3] for call in slots.call_args_list}), 3)
+        for call in slots.call_args_list:
+            config, work, _, tmp, foreign, foreign_copy = call.args
+            self.assertEqual(tmp.parent, foreign.parents[1].with_name(tmp.parent.name))
+            self.assertEqual(foreign.parents[1], foreign_copy.parents[2])
+            if work.parent.parent == tmp.parent:
+                self.assertNotEqual(work.parent, tmp)
+                self.assertIn('permissions.harness.network.enabled=false', config)
         run.assert_not_called()
 
     def test_only_successful_isolation_records_checked_version(self):
@@ -158,6 +180,7 @@ class IsolationArgumentTests(unittest.TestCase):
              mock.patch.object(h, 'probe_cli_version', return_value='0.170.0'), \
              mock.patch.object(isolation, 'probes', return_value=[]), \
              mock.patch.object(isolation, 'outputs_probes', return_value=[]), \
+             mock.patch.object(isolation, 'slot_probe_rows', return_value=[]), \
              mock.patch.object(isolation, 'probe_result', return_value='실행 오류') as probe, \
              contextlib.redirect_stdout(io.StringIO()):
             checked = Path(tmp) / 'codex-isolation-version.txt'

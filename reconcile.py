@@ -446,8 +446,9 @@ def reconcile_planned(store, rid, deadline):
     ident=res['identity'] or {}
     if res['kind'] in ('temporary','workspace','check_copy'):
         path=Path(ident['path'])
-        if path.exists() or path.is_symlink():
-            activate_resource(store,rid,folder_identity(path))
+        observed = resource_folder_stat(store, res, path)
+        if observed is not None:
+            activate_resource(store,rid,folder_identity_record(path, observed))
         elif run_finished(store,res):
             resource_state(store,rid,'released')
         return
@@ -528,6 +529,13 @@ def reconcile_running(store, job_id, deadline):
     run=store.run(job['latest_run_id'])
     for res in resource_status(store,job):
         if res['owner_run']==run['run_id'] and res['kind'] in ('temporary','check_copy') and res['identity'] and 'inode' in res['identity']:
+            if run.get('tmp_slot'):
+                path = Path(res['identity']['path'])
+                observed = resource_folder_stat(store, res, path)
+                if observed is None:
+                    continue
+                if not folder_identity_matches(path, observed, res['identity']):
+                    raise OSError('자원 폴더 식별 불일치')
             evidence_first(store,res)
     raw=Path(run['artifact_dir'])
     stdout=(raw/'stdout.jsonl').read_text(errors='replace') if (raw/'stdout.jsonl').exists() else ''
@@ -599,6 +607,61 @@ def restart_queued(store, job_id, deadline):
         supervisor_failed(store,job,str(exc))
 
 
+PROCESS_RESOURCES = ('coalition', 'supervisor', 'watcher', 'worker', 'check', 'diagnostic')
+TEMPORARY_RESOURCES = ('temporary', 'check_copy')
+
+
+def pending_resources(store, run_id, kinds):
+    placeholders = ','.join('?' for _ in kinds)
+    return store.db.execute("SELECT 1 FROM resources WHERE owner_run=? AND state!='released' AND kind IN ("
+                            + placeholders + ') LIMIT 1', (run_id, *kinds)).fetchone()
+
+
+def resource_folder_stat(store, res, path):
+    try:
+        if res['kind'] in TEMPORARY_RESOURCES:
+            lease = store.run(res['owner_run']).get('tmp_slot')
+            if lease:
+                slot = h.checked_run_slot(lease, cleanup=True)
+                if slot is None:
+                    return None
+                h.verify_slot_lease(slot, res['owner_run'])
+                temporary = path.parent if res['kind'] == 'check_copy' else path
+                prefix = 'codex-harness-' + res['job_id'][:8] + '-'
+                if temporary.parent != slot or not re.fullmatch(re.escape(prefix) + '[0-9a-f]{32}', temporary.name):
+                    raise OSError('임시 자원 경로 불일치')
+                if res['kind'] == 'check_copy':
+                    if path.name != 'tree' or res['details'].get('parent') != str(temporary):
+                        raise OSError('검사 사본 경로 불일치')
+                    info = h._tmp_stat(temporary)
+                    row = store.db.execute("""SELECT identity FROM resources WHERE owner_run=?
+                                            AND kind='temporary' AND state!='released'
+                                            AND json_extract(identity,'$.path')=?""",
+                                           (res['owner_run'], str(temporary))).fetchone()
+                    if not row or not folder_identity_matches(temporary, info, json.loads(row[0])):
+                        raise OSError('검사 사본 상위 폴더 식별 불일치')
+                else:
+                    return h._tmp_stat(path)
+        return _folder_stat(path)
+    except FileNotFoundError:
+        return None
+
+
+def release_run_slot(store, res):
+    run_id = res['owner_run']
+    if pending_resources(store, run_id, PROCESS_RESOURCES + TEMPORARY_RESOURCES):
+        return
+    slot = h.checked_run_slot(res['identity'], cleanup=True)
+    if slot is not None:
+        contents = os.listdir(slot)
+        if contents:
+            if contents != [h.RUN_SLOT_LEASE]:
+                raise OSError('임시 슬롯에 미회수 항목 남음: ' + str(slot))
+            h.verify_slot_lease(slot, run_id)
+            (slot / h.RUN_SLOT_LEASE).unlink()
+    resource_state(store, res['id'], 'released')
+
+
 def reconcile_resource(store, rid, deadline):
     res=resource(store,rid)
     if res['state']=='released' or retire_foreign_resources(store, res) or not run_finished(store,res):
@@ -612,7 +675,10 @@ def reconcile_resource(store, rid, deadline):
         return
     if res['kind']=='coalition':
         return
-    if res['kind'] in ('supervisor','watcher','worker','check','diagnostic'):
+    if res['kind']=='tmp_slot':
+        release_run_slot(store, res)
+        return
+    if res['kind'] in PROCESS_RESOURCES:
         boot_records=[resource(store,r[0]) for r in store.db.execute("SELECT id FROM resources WHERE owner_run=? AND kind='coalition'",(res['owner_run'],))]
         if any(r['identity'] and 'boot' in r['identity'] and not h.coalition.current(r['identity']) for r in boot_records):
             resource_state(store,rid,'released')
@@ -628,8 +694,12 @@ def reconcile_resource(store, rid, deadline):
         release_worktree(job,ident,verify_existing=True)
     else:
         path=Path(ident['path'])
-        if path.exists() or path.is_symlink():
-            if not folder_identity_matches(path,_folder_stat(path),ident):
+        slotted = res['kind'] in TEMPORARY_RESOURCES and store.run(res['owner_run']).get('tmp_slot')
+        if slotted and pending_resources(store, res['owner_run'], PROCESS_RESOURCES):
+            return
+        observed = resource_folder_stat(store, res, path)
+        if observed is not None:
+            if not folder_identity_matches(path,observed,ident):
                 raise OSError('자원 폴더 식별 불일치')
             if res['kind']=='workspace':
                 verify_workspace_evidence(job)
@@ -644,7 +714,10 @@ def reconcile_resource(store, rid, deadline):
                 evidence_first(store,res)
             elif res['kind']=='check_copy':
                 evidence_first(store,res)
-            remove_tree_incremental(path,deadline)
+            if slotted:
+                remove_tree_incremental(path,deadline,expected=observed)
+            else:
+                remove_tree_incremental(path,deadline)
         elif res['kind']=='workspace':
             release_worktree(job,dict(path=job['work_dir'],git_root=job.get('git_root')))
     resource_state(store,rid,'released')

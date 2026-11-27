@@ -88,6 +88,9 @@ TRIAL_SETTINGS = {
     'mcp_servers.<name>.enabled': False,
 }
 FILESYSTEM_DEFAULTS = {'/Users': 'deny', '/Volumes': 'deny'}
+RUN_TMP_PARENT = 'codex-harness-runs'
+RUN_SLOT_COUNT = 16
+RUN_SLOT_LEASE = '.lease'
 OUTPUTS_MAX_BYTES = 100 * 1024 * 1024
 OUTPUTS_MAX_FILES = 1000
 
@@ -533,18 +536,29 @@ def start_cli_version(store, job, result, version=None):
     return result
 
 
-def policy_fingerprint(store, job):
+def policy_fingerprint(store, job, *, legacy=False):
     work = store.root / 'work' / job['job_id'] / 'tree'
     paths = config_paths(Path(job['target_dir'])) + config_paths(work)
     configs = {str(p): digest(p.read_bytes()) if p.is_file() else None for p in paths}
     env = model_cli_env(source=job.get('supervisor_environment') or None)
     for key in ('FAKE_CODEX_SCENARIO', 'FAKE_CODEX_TRACE'):
         env.pop(key, None)
-    return digest(canonical({'configs': configs, 'home': str(worker_home()),
-                             'command': configured_command(), 'environment': env,
-                             'settings': TRIAL_SETTINGS, 'features': DISABLED_FEATURES,
-                             'reasoning_effort': job['instruction']['reasoning_effort'],
-                             'filesystem_defaults': FILESYSTEM_DEFAULTS}))
+    policy = {'configs': configs, 'home': str(worker_home()),
+              'command': configured_command(), 'environment': env,
+              'settings': TRIAL_SETTINGS, 'features': DISABLED_FEATURES,
+              'reasoning_effort': job['instruction']['reasoning_effort'],
+              'filesystem_defaults': FILESYSTEM_DEFAULTS}
+    if not legacy:
+        policy['temporary_layout'] = [str(run_tmp_parent(job.get('supervisor_environment'))), RUN_SLOT_COUNT]
+    return digest(canonical(policy))
+
+
+def accepted_policy(store, job, current):
+    if job['policy_hash'] == current:
+        return True
+    # Only jobs admitted before the layout was recorded may use the old hash.
+    return ('temporary_layout' not in job and
+            job['policy_hash'] == policy_fingerprint(store, job, legacy=True))
 
 
 def toml(value):
@@ -553,10 +567,10 @@ def toml(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def _tmp_stat(path):
+def _tmp_stat(path, mode=0o700):
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise HarnessError('임시 폴더 소유/형식/권한 불일치')
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != mode:
+        raise HarnessError('임시 폴더 소유/형식/권한 불일치: ' + str(path))
     return info
 
 
@@ -564,8 +578,131 @@ def tmp_identity(path):
     return folder_identity_record(path, _tmp_stat(path))
 
 
-def create_run_tmp(job_id):
-    base = Path(os.environ.get('HARNESS_TMP_BASE', '/private/tmp')).resolve(strict=True)
+def run_tmp_parent(source=None):
+    env = source or os.environ
+    return Path(env.get('HARNESS_TMP_BASE', '/private/tmp')).resolve() / RUN_TMP_PARENT
+
+
+def run_tmp_slots(parent):
+    return [parent / ('slot-%02d' % i) for i in range(RUN_SLOT_COUNT)]
+
+
+def prepare_run_tmp_slots(parent):
+    with contextlib.suppress(FileExistsError):
+        parent.mkdir(mode=0o300)
+    _tmp_stat(parent, 0o300)
+    for slot in run_tmp_slots(parent):
+        try:
+            slot.lstat()
+        except FileNotFoundError:
+            with contextlib.suppress(FileExistsError):
+                slot.mkdir(mode=0o700)
+
+
+def checked_run_slot(record, *, cleanup=False):
+    slot = Path(record['path'])
+    if not slot.is_absolute() or slot.parent.name != RUN_TMP_PARENT or slot not in run_tmp_slots(slot.parent):
+        raise HarnessError('임시 슬롯 경로 불일치')
+    try:
+        if slot.parent.parent.resolve(strict=True) != slot.parent.parent:
+            raise HarnessError('임시 상위 경로 교체 감지: ' + str(slot.parent))
+        parent_info = _tmp_stat(slot.parent, 0o300)
+        slot_info = _tmp_stat(slot)
+    except FileNotFoundError:
+        if cleanup:
+            return None
+        raise
+    if (folder_identity_matches(slot.parent, parent_info, record['parent']) and
+            folder_identity_matches(slot, slot_info, record)):
+        return slot
+    if cleanup and record['boot'] != lc.boot_id():
+        return None  # A reboot may have recreated the pool at the same path.
+    raise HarnessError('임시 슬롯 식별 불일치: ' + str(slot))
+
+
+def verify_slot_lease(slot, run_id):
+    try:
+        fd = os.open(slot / RUN_SLOT_LEASE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise HarnessError('임시 슬롯 대여 표시 유실: ' + str(slot)) from None
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        expected = run_id.encode()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+                stream.read(len(expected) + 1) != expected):
+            raise HarnessError('임시 슬롯 대여 표시 불일치: ' + str(slot))
+
+
+def borrowed_tmp_slots(store):
+    slots = {}
+    for identity, error, run_id in store.db.execute(
+            "SELECT identity,error,owner_run FROM resources WHERE kind='tmp_slot' AND state!='released'"):
+        record = json.loads(identity)
+        slots[Path(record['path'])] = (record, error, run_id)
+    return slots
+
+
+def unavailable_tmp_slots(store):
+    parent = run_tmp_parent()
+    borrowed = borrowed_tmp_slots(store)
+    errors = []
+    try:
+        _tmp_stat(parent, 0o300)
+    except FileNotFoundError:
+        return [{'slot': slot.name, 'path': str(slot), 'reason': '대여 중인 슬롯 상위 유실'}
+                for slot in borrowed if slot.parent == parent]
+    except (OSError, HarnessError) as exc:
+        return [{'path': str(parent), 'reason': str(exc)}]
+    for slot in run_tmp_slots(parent):
+        try:
+            _tmp_stat(slot)
+            if slot in borrowed:
+                record, reason, run_id = borrowed[slot]
+                checked_run_slot(record)
+                verify_slot_lease(slot, run_id)
+            else:
+                reason = '미확인 항목 남음' if os.listdir(slot) else None
+        except FileNotFoundError:
+            reason = '대여 중인 슬롯 유실' if slot in borrowed else None
+        except (OSError, HarnessError) as exc:
+            reason = str(exc)
+        if reason:
+            errors.append({'slot': slot.name, 'path': str(slot), 'reason': reason})
+    return errors
+
+
+def claim_run_slot(store, job):
+    """Reserve in the dispatch transaction, with a filesystem fence for other stores."""
+    parent = run_tmp_parent(job.get('supervisor_environment'))
+    run_id = job['latest_run_id']
+    with store.transaction():
+        prepare_run_tmp_slots(parent)
+        borrowed = borrowed_tmp_slots(store)
+        for slot in run_tmp_slots(parent):
+            if slot in borrowed:
+                continue
+            try:
+                info = _tmp_stat(slot)
+                if os.listdir(slot):
+                    continue
+                record = folder_identity_record(slot, info)
+                record.update(parent=folder_identity_record(parent, _tmp_stat(parent, 0o300)),
+                              boot=lc.boot_id())
+                fd = os.open(slot / RUN_SLOT_LEASE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except (OSError, HarnessError):
+                continue
+            # An interruption before commit leaves a nonempty, unassignable slot.
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(run_id.encode())
+            rid = plan_resource(store, job, run_id, 'tmp_slot', record)
+            activate_resource(store, rid, record)
+            store.patch_run(run_id, tmp_slot=record)
+            return slot
+
+
+def create_run_tmp(job_id, *, slot=None):
+    base = slot if slot is not None else run_tmp_parent().parent.resolve(strict=True)
     path = Path(tempfile.mkdtemp(prefix='codex-harness-' + job_id[:8] + '-', dir=str(base)))
     _tmp_stat(path)  # mkdtemp creates 0700; verify immediately without following links.
     return path
@@ -597,7 +734,13 @@ def remove_run_tmp(record, job_id):
 
 
 def allocate_run_tmp(store, job, run, kind):
-    base = Path(os.environ.get('HARNESS_TMP_BASE', '/private/tmp')).resolve(strict=True)
+    lease = store.run(run['run_id']).get('tmp_slot')
+    if lease:
+        base = checked_run_slot(lease)
+        verify_slot_lease(base, run['run_id'])
+    else:
+        # Slotless records keep their original temporary-resource layout.
+        base = run_tmp_parent().parent.resolve(strict=True)
     path = base / ('codex-harness-' + job['job_id'][:8] + '-' + uuid.uuid4().hex)
     rid = plan_resource(store, job, run['run_id'], 'temporary', {'path': str(path)},
                         details={'purpose': kind, 'raw': run['artifact_dir']})
@@ -642,6 +785,11 @@ def permission_args(ins, work, outputs, store_root, mcp_names, tmp_dir, *, previ
     # 지시서 범위의 비밀 이름(.env·키 등)은 거부한다.
     # /Users와 /Volumes는 통째로 거부하며, 홈의 비밀 경로는 개별 경로로 거부한다.
     fs[str(work / '.git')] = 'deny'
+    slot = tmp_dir.parent
+    if slot.parent.name == RUN_TMP_PARENT and slot in run_tmp_slots(slot.parent):
+        fs[str(slot.parent)] = 'read'
+        fs.update({str(other): 'read' if other == slot else 'deny'
+                   for other in run_tmp_slots(slot.parent)})
     settings = {k: v for k, v in TRIAL_SETTINGS.items() if v is not None and '<name>' not in k}
     settings.update({
         'permissions.harness.extends': ':read-only',
@@ -1045,13 +1193,20 @@ def secure_parent(root, rel, create=False):
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
         components = list(root.parts[1:]) + list(PurePosixPath(rel).parts[:-1])
+        slot = root.parent.parent
+        pool = slot.parent
+        search_index = len(pool.parts) - 2 if pool.name == RUN_TMP_PARENT and slot in run_tmp_slots(pool) else -1
         for index, part in enumerate(components):
             if create and index >= len(root.parts) - 1:
                 try:
                     os.mkdir(part, mode=0o755, dir_fd=fd)
                 except FileExistsError:
                     pass
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            if index == search_index and sys.platform == 'darwin':
+                # Darwin O_SEARCH = O_EXEC | O_DIRECTORY, absent from Python 3.9's os module.
+                flags |= 0x40000000
+            child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
         yield fd, PurePosixPath(rel).name
@@ -1748,6 +1903,8 @@ def finish(store, job_id, state, reason, run_id=None, *, cli_version=None):
              'artifact_paths': {'raw': run['artifact_dir'], 'bundle': job.get('bundle_path'),
                                 'outputs': str(run_outputs(run))},
              'cleanup': job.get('cleanup'), 'preservation': job.get('preservation')}
+    if run.get('tmp_slot'):
+        facts['tmp_slot'] = Path(run['tmp_slot']['path']).name
     save_json(Path(run['artifact_dir']) / 'execution.json', facts)
     store.patch_run(run_id, cleanup=job.get('cleanup'))
     return True
@@ -1901,12 +2058,15 @@ def execute(store, job):
     version = CLI_VERSION_FAILED
     try:
         check_worker_home()
-        if job['policy_hash'] != policy_fingerprint(store, job):
+        policy = policy_fingerprint(store, job)
+        if not accepted_policy(store, job, policy):
             raise HarnessError('실행 전 권한/설정 계약 변경', 4)
         if run['sequence'] == 1:
             prepare(store, job)
             # The first copy may introduce the declared project's config at its new path.
-            store.patch(job['job_id'], policy_hash=policy_fingerprint(store, job))
+            policy = policy_fingerprint(store, job)
+        if run['sequence'] == 1 or job['policy_hash'] != policy:
+            store.patch(job['job_id'], policy_hash=policy, temporary_layout=True)
         job = store.get(job['job_id'])
         work = Path(job['work_dir'])
         report_path = raw / 'report.json'
@@ -2111,20 +2271,24 @@ def supervise(store, job_id, run_id=None):
             store.patch_run(run_id, supervisor=me, coalition=identity)
             store.db.execute("UPDATE resources SET state='live',identity=? WHERE owner_run=? AND kind='supervisor'",
                              (json.dumps(me),run_id))
-        while True:
-            with store.transaction():
-                job = store.get(job_id)
-                if job['latest_run_id'] != run_id or job['state'] != 'queued' or job.get('supervisor') != me:
-                    return
-                rows = store.jobs()
-                occupied = sum(j['state'] in OCCUPIES_SLOT for j in rows)
-                first = next((j['job_id'] for j in rows if j['state'] == 'queued'), None)
-                limit = job['max_workers']
-                if limit is None or (first == job_id and occupied < limit):
-                    job.update(state='running', reason='실행 중')
-                    store.put(job)
-                    break
-            time.sleep(0.1)
+        try:
+            while True:
+                with store.transaction():
+                    job = store.get(job_id)
+                    if job['latest_run_id'] != run_id or job['state'] != 'queued' or job.get('supervisor') != me:
+                        return
+                    rows = store.jobs()
+                    occupied = sum(j['state'] in OCCUPIES_SLOT for j in rows)
+                    first = next((j['job_id'] for j in rows if j['state'] == 'queued'), None)
+                    limit = job['max_workers']
+                    if (limit is None or (first == job_id and occupied < limit)) and claim_run_slot(store, job):
+                        job.update(state='running', reason='실행 중')
+                        store.put(job)
+                        break
+                time.sleep(0.1)
+        except (HarnessError, OSError) as exc:
+            supervisor_failed(store, job, str(exc))
+            raise
         execute(store, store.get(job_id))
 
 
@@ -2186,6 +2350,10 @@ def summary(store, job):
             'excluded_secrets': job.get('excluded_secrets', []),
             'apply_result': job.get('apply_result'),
             'trial_settings': list(TRIAL_SETTINGS)}
+    if run.get('tmp_slot'):
+        value['tmp_slot'] = Path(run['tmp_slot']['path']).name
+    if job.get('reason') == 'supervisor_lost' and job.get('supervisor_error'):
+        value['supervisor_error'] = job['supervisor_error']
     if job.get('apply_recovery'):
         value['apply_recovery'] = job['apply_recovery']
     if job.get('remote_managed'):
@@ -2394,6 +2562,8 @@ def start(store, path, *, request_id=None):
             raise HarnessError('HARNESS_MAX_WORKERS는 양의 정수여야 함', 2)
         if limit is not None and limit <= 0:
             raise HarnessError('HARNESS_MAX_WORKERS는 양의 정수여야 함', 2)
+        if limit is not None and limit > RUN_SLOT_COUNT:
+            raise HarnessError('HARNESS_MAX_WORKERS는 임시 슬롯 수(%d)를 초과할 수 없음' % RUN_SLOT_COUNT, 2)
         for existing in ([] if context else store.jobs()):
             if (existing.get('responsible', {}).get('kind') == 'session' and
                     existing['responsible'].get('id') == store.caller['session_id'] and
@@ -2420,6 +2590,7 @@ def start(store, path, *, request_id=None):
         job['target_identity'] = directory_identity(target)
         job['supervisor_environment'] = supervisor_environment(job)
         job['policy_hash'] = policy_fingerprint(store, job)
+        job['temporary_layout'] = True
         store.put(job)
         if context:
             store.db.execute('UPDATE jobs SET fence=? WHERE job_id=?', (context['epoch'],job_id))
@@ -2544,7 +2715,8 @@ def resume_job(store, job_id, input_path, **request):
             raise HarnessError('지시서 계약 변경', 4, job_id)
         if worker_home() != Path(job.get('worker_home', str(worker_home()))):
             raise HarnessError('일꾼 홈 변경', 4, job_id)
-        if job['policy_hash'] != policy_fingerprint(store, job):
+        policy = policy_fingerprint(store, job)
+        if not accepted_policy(store, job, policy):
             raise HarnessError('재개 권한/설정 계약 변경', 4, job_id)
         if digest(canonical(snapshot(Path(job['work_dir'])))) != job.get('checkpoint_hash'):
             raise HarnessError('재개 작업 폴더가 보존 시점과 다름', 4, job_id)
@@ -2553,6 +2725,7 @@ def resume_job(store, job_id, input_path, **request):
         except (OSError, UnicodeError):
             raise HarnessError('--input에는 읽을 수 있는 답변 파일 경로가 필요합니다.', 2, job_id) from None
         prepare_write_parents(Path(job['work_dir']), job['instruction'])
+        job.update(policy_hash=policy, temporary_layout=True)
         result = enqueue(store, job, input_path)
         admitted.append(job)
         return result
@@ -2984,6 +3157,7 @@ def main(argv=None):
                 result = (summary(store, store.get(args.job_id)) if args.job_id else
                           {'job_id': None, 'state': 'list', 'reason': '', 'result_path': str(store.root),
                            'jobs': [summary(store, job) for job in store.jobs()]})
+                result['unavailable_tmp_slots'] = unavailable_tmp_slots(store)
             code = 0
         elif args.command == 'result' and args.reviewed is None:
             result, code = summary(store, store.get(args.job_id)), 0

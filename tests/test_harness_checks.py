@@ -220,10 +220,12 @@ class WorkerCapTests(unittest.TestCase):
     def test_invalid_limit_code_two(self):
         path = self.base / 'invalid.json'
         h.save_json(path, self.doc)
-        for value in ('0', '-1', 'text'):
+        for value in ('0', '-1', 'text', '17'):
             with self.subTest(value=value):
                 self.env['HARNESS_MAX_WORKERS'] = value
-                self.cli('start', '--instruction', str(path), expect=2)
+                result = self.cli('start', '--instruction', str(path), expect=2)
+                if value == '17':
+                    self.assertIn('임시 슬롯 수(16)', result['reason'])
 
     def test_wait_before_supervisor_publication(self):
         self.env['FAKE_CODEX_SCENARIO'] = 'question'

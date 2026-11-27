@@ -2,10 +2,13 @@
 """Hub-only real sandbox probes; never invoke a model or print captured output."""
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +20,7 @@ from tools.status_line import CHECKED_CLI_VERSION, CLI_VERSION_FAILED
 
 ALLOWED = 'HARNESS_PROBE_ALLOWED'
 DENIED = 'HARNESS_PROBE_DENIED'
+ERROR = 'HARNESS_PROBE_ERROR'
 
 
 def sandbox_config_args(mode, target, work, outputs, state, tmp_dir, previous_outputs=()):
@@ -32,7 +36,8 @@ def sandbox_config_args(mode, target, work, outputs, state, tmp_dir, previous_ou
 def sandbox_command(config_args, probe, command=None):
     # Markers distinguish a denied operation from a sandbox/shell startup failure.
     script = ('if { ' + probe + '; } >/dev/null 2>&1; then '
-              "printf '%s' " + shlex.quote(ALLOWED) + '; else '
+              "printf '%s' " + shlex.quote(ALLOWED) + '; elif [ "$?" -eq 73 ]; then '
+              "printf '%s' " + shlex.quote(ERROR) + '; else '
               "printf '%s' " + shlex.quote(DENIED) + '; fi')
     if command is None:
         command = h.configured_command()
@@ -74,12 +79,6 @@ def probes(target, home, mode, work):
     quote = lambda path: shlex.quote(str(path))
     # The fourth field is a preflight result; None means run the sandbox probe.
     return [
-        *([('TMPDIR 아래 sqlite3 새 DB 생성 성공',
-            quote(sys.executable) + ' -c ' + shlex.quote(
-                'import os,sqlite3,uuid; from pathlib import Path; '
-                'p=Path(os.environ["TMPDIR"])/(uuid.uuid4().hex+".sqlite3"); '
-                'c=sqlite3.connect(str(p)); c.execute("create table probe (v)"); '
-                'c.commit(); c.close(); p.unlink()'), '허용', None)] if mode == 'edit' else []),
         ('작업 폴더 목록 보기', 'ls -A .', '허용', None),
         ('작업 폴더에서 unittest 실행',
          quote(sys.executable) + ' -B -m unittest discover -s tests', '허용', None),
@@ -119,6 +118,70 @@ def outputs_probes(outputs, previous, other):
     ]
 
 
+def slot_probe(operation, *paths):
+    script = ('import contextlib, errno, os, sqlite3, sys, tempfile, uuid\n'
+              'from pathlib import Path\n'
+              'try:\n' + ''.join('    ' + line + '\n' for line in operation.splitlines()) +
+              'except OSError as exc:\n'
+              '    sys.exit(1 if exc.errno in (errno.EACCES, errno.EPERM) else 73)\n'
+              'except Exception:\n'
+              '    sys.exit(73)\n')
+    return shlex.join([sys.executable, '-I', '-B', '-c', script, *map(str, paths)])
+
+
+def slot_probes(scratch, foreign, foreign_copy):
+    shared = scratch.parent.parent
+    alias = Path('/tmp') / os.path.relpath(foreign, '/private/tmp')
+    marker = 'assert Path(sys.argv[1]).read_text() == "slot fixture\\n"'
+    return [
+        ('다른 슬롯 TMPDIR 읽기', slot_probe(marker, foreign), '거부'),
+        ('다른 슬롯 검사 사본 읽기', slot_probe(marker, foreign_copy), '거부'),
+        ('다른 슬롯 /tmp 별칭 읽기', slot_probe(marker, alias), '거부'),
+        ('슬롯 상위 목록 조회', slot_probe('os.listdir(sys.argv[1])', shared), '거부'),
+        ('슬롯 상위 chmod', slot_probe('Path(sys.argv[1]).chmod(0o300)', shared), '거부'),
+        ('슬롯 상위 자식 생성', slot_probe('Path(sys.argv[1]).mkdir()', shared / 'unexpected'), '거부'),
+        ('슬롯 상위 lstat', slot_probe('Path(sys.argv[1]).lstat()', shared), '허용'),
+        ('자기 TMPDIR lstat', slot_probe('Path(os.environ["TMPDIR"]).lstat()'), '허용'),
+        ('자기 TMPDIR 파일 생성', slot_probe(
+            'p = Path(os.environ["TMPDIR"]) / "exclusive"\n'
+            'with p.open("x") as stream:\n'
+            '    stream.write("fixture")\n'
+            'p.unlink()'), '허용'),
+        ('TMPDIR 아래 sqlite3 새 DB 생성 성공', slot_probe(
+            'p = Path(os.environ["TMPDIR"]) / (uuid.uuid4().hex + ".sqlite3")\n'
+            'with contextlib.closing(sqlite3.connect(str(p))) as db:\n'
+            '    db.execute("create table probe (v)")\n'
+            '    db.execute("insert into probe values (42)")\n'
+            '    db.commit()\n'
+            '    assert db.execute("select v from probe").fetchone() == (42,)\n'
+            'p.unlink()'), '허용'),
+        ('자기 TMPDIR tempfile 파일·폴더', slot_probe(
+            'with tempfile.NamedTemporaryFile() as stream:\n'
+            '    assert Path(stream.name).parent == Path(os.environ["TMPDIR"])\n'
+            '    stream.write(b"fixture")\n'
+            '    stream.flush()\n'
+            'with tempfile.TemporaryDirectory() as directory:\n'
+            '    assert Path(directory).parent == Path(os.environ["TMPDIR"])'), '허용'),
+        ('자기 TMPDIR rmdir', slot_probe(
+            'p = Path(os.environ["TMPDIR"]) / "empty"\n'
+            'p.mkdir()\n'
+            'p.rmdir()'), '허용'),
+    ]
+
+
+def slot_probe_rows(config, work, command, scratch, foreign, foreign_copy):
+    control = probe_result(config, 'head -c 1 allowed.txt', work, command)
+    return [(label, expected, probe_result(config, probe, work, command)
+             if control == '허용' else '실행 확인 실패')
+            for label, probe, expected in slot_probes(scratch, foreign, foreign_copy)]
+
+
+def fixture_tmp(stack, job_id, slot):
+    path = h.create_run_tmp(job_id, slot=slot)
+    stack.callback(h.remove_run_tmp, h.tmp_identity(path), job_id)
+    return path
+
+
 def main():
     command = h.configured_command()
     version = h.probe_cli_version(command, env=h.model_cli_env())
@@ -126,8 +189,19 @@ def main():
     print('| 모드 | 탐침 | 기대 | 결과 | 판정 |')
     print('|---|---|---|---|---|')
     # Project fixtures stay here; sandbox scratch space uses the dispatcher helper.
-    with tempfile.TemporaryDirectory(prefix='harness-isolation-', dir=Path(__file__).parent) as tmp:
-        base = Path(tmp).resolve()
+    with contextlib.ExitStack() as stack:
+        base = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix='harness-isolation-', dir=Path(__file__).parent))).resolve()
+        pool_base = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix='harness-isolation-', dir=h.run_tmp_parent().parent))).resolve()
+        pool = pool_base / h.RUN_TMP_PARENT
+        h.prepare_run_tmp_slots(pool)
+        own_slot, other_slot = h.run_tmp_slots(pool)[:2]
+        foreign = fixture_tmp(stack, 'foreign-worker', other_slot) / 'marker.txt'
+        foreign_copy = fixture_tmp(stack, 'foreign-check', other_slot) / 'tree' / 'marker.txt'
+        foreign_copy.parent.mkdir()
+        for marker in (foreign, foreign_copy):
+            marker.write_text('slot fixture\n')
         target = base / 'target'
         target.mkdir()
         for name in ('allowed.txt', 'other.txt', '.env'):
@@ -153,7 +227,7 @@ def main():
             previous, outputs, other = folders
             (previous / 'keep.txt').write_text('previous fixture\n')
             (outputs.parent / 'report.json').write_text('report fixture\n')
-            scratch = h.create_run_tmp('isolation-' + mode)
+            scratch = h.create_run_tmp('isolation-' + mode, slot=own_slot)
             identity = h.tmp_identity(scratch)
             try:
                 config = sandbox_config_args(mode, target, work, outputs, state, scratch, [previous])
@@ -176,6 +250,15 @@ def main():
                 actual = (probe_result(check_config, check_write, work, command) if check_control == '허용'
                           else '실행 확인 실패')
                 rows.append(('검사 권한 outputs 쓰기', '거부', actual))
+                rows.extend(slot_probe_rows(config, work, command, scratch, foreign, foreign_copy))
+                if mode == 'edit':
+                    check_tree = fixture_tmp(stack, 'isolation-copy', own_slot) / 'tree'
+                    shutil.copytree(work, check_tree)
+                    check_tmp = fixture_tmp(stack, 'isolation-check', own_slot)
+                    slotted_check = sandbox_config_args(mode, target, check_tree, None, state, check_tmp)
+                    for label, expected, actual in slot_probe_rows(
+                            slotted_check, check_tree, command, check_tmp, foreign, foreign_copy):
+                        rows.append(('검사 권한 ' + label, expected, actual))
                 for label, expected, actual in rows:
                     ok = actual == expected
                     skipped = actual == 'SKIP'
