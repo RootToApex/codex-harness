@@ -1,8 +1,10 @@
 """Lifecycle v2 contracts, offline and confined to temporary fixtures."""
+import contextlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -511,6 +513,46 @@ class StoreV2Tests(unittest.TestCase):
                     self.assertEqual(store.get('legacy')['reason'],'two')
                 finally:
                     store.db.close()
+
+
+class WaitPublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.store = mock.Mock(root=ROOT)
+        self.queued = dict(job_id='job', latest_run_id='run', state='queued', supervisor=None)
+        self.identity = dict(pid=123, pgid=123, birth=1)
+        self.launchctl = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '"PID" = 123;', ''))
+        self.sleep = mock.Mock()
+        for obj, name, replacement in (
+                (h, 'file_lock', lambda *args, **kwargs: contextlib.nullcontext(True)),
+                (h, 'summary', lambda store, job: dict(state=job['state'])),
+                (h, 'proc_identity', mock.Mock(return_value=self.identity)),
+                (h.coalition, 'launchctl', self.launchctl),
+                (h.time, 'sleep', self.sleep)):
+            patch = mock.patch.object(obj, name, replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_wait_continues_until_registered_supervisor_finishes(self):
+        self.store.get.side_effect = [self.queued, dict(self.queued, supervisor=self.identity, state='running'),
+                                      dict(self.queued, state='review_ready')]
+        self.assertEqual(h._wait_job(self.store, 'job', timeout=12), ({'state': 'review_ready'}, 0))
+        self.launchctl.assert_called_once_with('list', 'harness.job.run', timeout=0.25)
+        self.assertEqual(self.sleep.call_count, 2)
+
+    def test_wait_reports_supervisor_loss_when_dispatch_settled_and_no_pid(self):
+        self.store.get.return_value = self.queued
+        self.launchctl.return_value = subprocess.CompletedProcess([], 113, '', '')
+        result, code = h._wait_job(self.store, 'job', timeout=12)
+        self.assertEqual((code, result['state']), (1, 'queued'))
+        self.assertEqual(result['reason'], '감독 프로세스 소실 또는 기록 불일치')
+        self.sleep.assert_not_called()
+
+    def test_wait_bounds_publication_when_supervisor_never_records_identity(self):
+        self.store.get.return_value = self.queued
+        with mock.patch.object(h.time, 'monotonic', side_effect=[0, 0, 4]):
+            result, code = h._wait_job(self.store, 'job')
+        self.assertEqual((code, result['reason']), (3, '감독 등록 대기 시간 초과'))
+        self.sleep.assert_called_once()
 
 
 if __name__ == '__main__':

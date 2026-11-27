@@ -672,10 +672,7 @@ def reconcile_stage(store, stage, deadline):
         items=[r[0] for r in store.db.execute("SELECT DISTINCT job_id FROM apply_attempts WHERE stage!='finished'")]
         return reconcile_items(store,stage,items,lambda key,end:h.apply_v2.reconcile_job(store,key),deadline)
     if stage==7:
-        sessions={r[0] for r in store.db.execute('SELECT session_id FROM instances')}
-        for job in store.jobs() + h.remote.ledger_jobs(store.db):
-            sessions.update(s for s in [job.get('created_by'),job.get('responsible',{}).get('id'),*job.get('previous_sessions',[])] if s)
-        return reconcile_items(store,stage,sessions,lambda key,end:h.lc.write_snapshots(store.root,session=key),deadline)
+        return reconcile_items(store,stage,['snapshots'],lambda key,end:h.lc.write_snapshots(store.root),deadline)
     return h.remote.reconcile(store,deadline)
 
 

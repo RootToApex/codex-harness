@@ -729,6 +729,7 @@ class Store:
             if 'details' not in resource_columns:
                 self.db.execute("ALTER TABLE resources ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
         self._revised = set()
+        self._snapshot_changes = lc.snapshot_change_tracker(self.db)
         self.last_commit = None
 
     @contextlib.contextmanager
@@ -744,6 +745,7 @@ class Store:
             return
         self.db.execute('BEGIN IMMEDIATE')
         self._revised = set()
+        self._snapshot_changes.clear()
         changes = self.db.total_changes
         try:
             yield
@@ -756,9 +758,11 @@ class Store:
             raise
         finally:
             self._revised = set()
-        if self.db.total_changes != changes and not getattr(self, 'reconciling', False):
+            before = self._snapshot_changes.copy()
+            self._snapshot_changes.clear()
+        if before and not getattr(self, 'reconciling', False):
             try:
-                lc.write_snapshots(self.root)
+                lc.write_snapshots(self.root, before=before)
             except (OSError, ValueError, sqlite3.Error, KeyError):
                 pass  # Reconcile retries; a committed command must stay committed.
 
@@ -1912,8 +1916,8 @@ def supervisor_label(job):
     return 'harness.' + job['job_id'] + '.' + job['latest_run_id']
 
 
-def launched_pid(label):
-    result = coalition.launchctl('list', label, timeout=command_timeout(4))
+def launched_pid(label, *, timeout=4):
+    result = coalition.launchctl('list', label, timeout=command_timeout(timeout))
     if result.returncode in (3, 113):
         return None
     if result.returncode:
@@ -2330,22 +2334,43 @@ def wait_job(store, job_id, timeout=None):
 
 def _wait_job(store, job_id, timeout=None):
     begin = time.monotonic()
+    publication_run = None
     while True:
-        # start/resume publishes the supervisor under dispatch.lock. A missing
-        # identity while that lock is held is an in-flight publication, not loss.
-        # Nonblocking acquisition preserves wait's timeout even during startup.
         with file_lock(store.root / 'dispatch.lock', blocking=False) as settled:
             job = store.get(job_id)
-            publishing = not settled and not job.get('supervisor')
+        publishing = False
+        if job['state'] == 'queued' and not job.get('supervisor'):
+            # launchd can start the supervisor before it records its own identity.
+            publishing = not settled
+            if settled:
+                try:
+                    pid = launched_pid(supervisor_label(job), timeout=0.25)
+                    publishing = bool(pid and proc_identity(pid))
+                except subprocess.TimeoutExpired:
+                    publishing = True
+                if not publishing:
+                    # The child may have finished between the ledger and launchd reads.
+                    current = store.get(job_id)
+                    publishing = (current['state'] == 'queued' and not current.get('supervisor')
+                                  and current['latest_run_id'] != job['latest_run_id'])
+                    job = current
         result = summary(store, job)
         if job['state'] in WAIT_RETURN:
             return result, 0
         if job['state'] not in ('queued', 'running') or (not publishing and not same_process(job.get('supervisor'))):
             result['reason'] = '감독 프로세스 소실 또는 기록 불일치'
             return result, 1
-        if timeout is not None and time.monotonic() - begin >= timeout:
+        now = time.monotonic()
+        if timeout is not None and now - begin >= timeout:
             result['reason'] = '아직 실행 중: 대기 시간 초과'
             return result, 3
+        if publishing:
+            if publication_run != job['latest_run_id']:
+                publication_run = job['latest_run_id']
+                publication_deadline = now + 4
+            elif now >= publication_deadline:
+                result['reason'] = '감독 등록 대기 시간 초과'
+                return result, 3
         time.sleep(0.1)
 
 

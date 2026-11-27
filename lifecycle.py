@@ -161,8 +161,12 @@ def hub_roots(root):
     return {os.path.realpath(os.path.expanduser(p)) for p in value}
 
 
+def job_target(job):
+    return job.get('local_dir') if job.get('_remote_table') or job.get('host') else job.get('target_dir')
+
+
 def match_rank(job, instance, roots, projects):
-    target = job.get('local_dir') if job.get('_remote_table') or job.get('host') else job.get('target_dir')
+    target = job_target(job)
     if (job.get('_remote_table') or job.get('host')) and not target:
         return None
     if target and projects.get(target) == projects.get(instance['cwd']):
@@ -174,9 +178,21 @@ def match_rank(job, instance, roots, projects):
 
 
 def project_map(jobs, registered):
-    paths = {j.get('local_dir') if j.get('_remote_table') or j.get('host') else j.get('target_dir') for j in jobs} | {i['cwd'] for i in registered}
+    paths = {job_target(j) for j in jobs} | {i['cwd'] for i in registered}
     paths.discard(None)
     return {p: project(p) for p in paths}
+
+
+def read_jobs(db, open_only=False):
+    from remote import ledger_jobs
+    sql = 'SELECT data FROM jobs'
+    terminal = tuple(TERMINAL) if open_only else ()
+    if terminal:
+        sql += ' WHERE state NOT IN (%s) ORDER BY rowid' % ','.join('?' for _ in terminal)
+    jobs = [json.loads(row[0]) for row in db.execute(sql, terminal)]
+    jobs = [j for j in jobs if not j.get('remote_managed')]
+    jobs.extend(j for j in ledger_jobs(db) if not open_only or j['state'] not in TERMINAL)
+    return jobs
 
 
 def read_view(db):
@@ -185,10 +201,7 @@ def read_view(db):
     try:
         generation = db.execute('SELECT generation FROM meta WHERE id=1').fetchone()[0]
         instance_generation = db.execute('SELECT generation FROM instance_meta WHERE id=1').fetchone()[0]
-        jobs = [json.loads(row[0]) for row in db.execute('SELECT data FROM jobs')]
-        jobs = [j for j in jobs if not j.get('remote_managed')]
-        from remote import ledger_jobs
-        jobs.extend(ledger_jobs(db))
+        jobs = read_jobs(db)
         registered = instances(db)
         ops = [(j, json.loads(p) if p else None) for j, p in db.execute('SELECT job_id,process FROM ops')]
         waiters = [dict(zip(('session_id','instance','process'), (s, i, json.loads(p))))
@@ -198,9 +211,19 @@ def read_view(db):
         db.execute('ROLLBACK')
 
 
+def obligation_item(job, category):
+    return dict(job_id=job['job_id'], title=job.get('instruction', {}).get('title', ''),
+                state=job['state'], responsible=job.get('responsible', {}), category=category,
+                adopted_from=job.get('adopted_from'), host=job.get('host'),
+                remote_request=job.get('_remote_table')=='remote_requests',
+                remote_error=job.get('remote_error'), last_checked=job.get('last_checked'))
+
+
 def obligations(view, sid, roots, projects=None):
     registered = [i for i in view['instances'] if i['session_id'] == sid]
-    projects = project_map([j for j in view['jobs'] if j['state'] not in TERMINAL and j.get('responsible', {}).get('kind') == 'owner'], registered) if projects is None else projects
+    if projects is None:
+        owner_jobs = [j for j in view['jobs'] if j['state'] not in TERMINAL and j.get('responsible', {}).get('kind') == 'owner']
+        projects = project_map(owner_jobs, registered) if owner_jobs and registered else {}
     result = []
     for job in view['jobs']:
         if job['state'] in TERMINAL:
@@ -214,11 +237,7 @@ def obligations(view, sid, roots, projects=None):
         elif sid == job.get('created_by') or sid in job.get('previous_sessions', []):
             category = '다른 세션으로 넘어감'
         if category:
-            result.append(dict(job_id=job['job_id'], title=job.get('instruction', {}).get('title', ''),
-                               state=job['state'], responsible=owner, category=category,
-                               adopted_from=job.get('adopted_from'), host=job.get('host'),
-                               remote_request=job.get('_remote_table')=='remote_requests',
-                               remote_error=job.get('remote_error'),last_checked=job.get('last_checked')))
+            result.append(obligation_item(job, category))
     return result
 
 
@@ -231,41 +250,206 @@ def snapshot_path(root, sid):
     return Path(root) / 'obligations' / (session_id(sid) + '.json')
 
 
-def publish_snapshot(root, sid, value):
-    path = snapshot_path(root, sid)
-    path.parent.mkdir(exist_ok=True)
-    with (path.parent / '.lock').open('a') as lock:
+@contextlib.contextmanager
+def snapshot_lock(root):
+    directory = Path(root) / 'obligations'
+    directory.mkdir(exist_ok=True)
+    with (directory / '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            previous = json.loads(path.read_text())
-        except (OSError, ValueError):
-            previous = {'generation': -1}
-        if previous['generation'] >= value['generation']:
+        yield directory
+
+
+def publish_snapshot(root, sid, value):
+    with snapshot_lock(root):
+        return _publish_snapshot(root, sid, value)
+
+
+def _publish_snapshot(root, sid, value, write_empty=True):
+    path = snapshot_path(root, sid)
+    try:
+        previous = json.loads(path.read_text())
+    except FileNotFoundError:
+        if not write_empty and not value['obligations']:
             return False
-        tmp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-        try:
-            with tmp.open('w') as out:
-                json.dump(value, out, ensure_ascii=False)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
-        return True
+        previous = {}
+    except (OSError, ValueError):
+        previous = {}
+    if isinstance(previous, dict):
+        generation = previous.get('generation')
+        if isinstance(generation, int) and (generation >= value['generation'] or
+                previous.get('obligations') == value['obligations']):
+            return False
+    tmp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        with tmp.open('w') as out:
+            json.dump(value, out, ensure_ascii=False)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
 
 
-def write_snapshots(root, session=None):
-    with contextlib.closing(read_only(root)) as db:
-        view = read_view(db)
-    sessions = {i['session_id'] for i in view['instances']}
-    for job in view['jobs']:
-        sessions.update(s for s in [job.get('created_by'), job.get('responsible', {}).get('id'),
-                                    *job.get('previous_sessions', [])] if s)
+def snapshot_inputs(db):
+    jobs = {(j.get('_remote_table'), j['job_id']): j for j in read_jobs(db, open_only=True)}
+    return jobs, instances(db)
+
+
+def snapshot_change_tracker(db):
+    """Remember the first value of each obligation input touched on this connection."""
+    original = {}
+
+    def remember(table, key, value, detail):
+        original.setdefault((table, key), (value, detail))
+
+    db.create_function('remember_snapshot_input', 4, remember)
+    for table, key, value, detail in (
+            ('jobs', 'job_id', 'data', 'state'),
+            ('remote_jobs', 'job_id', 'data', None),
+            ('remote_requests', 'request_id', 'data', None),
+            ('instances', 'instance', 'session_id', 'cwd')):
+        columns = [value] + ([detail] if detail else [])
+        for event in ('INSERT', 'UPDATE', 'DELETE'):
+            if event == 'INSERT':
+                args = 'NEW.%s, NULL, NULL' % key
+            else:
+                args = ', '.join(('OLD.' + key, 'OLD.' + value, 'OLD.' + detail if detail else 'NULL'))
+            when = ''
+            if event == 'UPDATE':
+                event_clause = 'UPDATE OF ' + ', '.join(columns)
+                when = 'WHEN ' + ' OR '.join('OLD.%s IS NOT NEW.%s' % (c, c) for c in columns)
+            else:
+                event_clause = event
+            db.execute(f"""CREATE TEMP TRIGGER snapshot_{table}_{event}
+                AFTER {event_clause} ON main.{table} {when}
+                BEGIN SELECT remember_snapshot_input('{table}', {args}); END""")
+    return original
+
+
+def job_sessions(job):
+    owner = job.get('responsible', {})
+    return {s for s in (job.get('created_by'), *job.get('previous_sessions', []),
+                        owner.get('id') if owner.get('kind') == 'session' else None) if s}
+
+
+def snapshot_fields(job):
+    if job is None:
+        return None
+    # Fields used by the output, the three category rules and project matching.
+    return (obligation_item(job, None), job.get('created_by'), job.get('previous_sessions', []),
+            job_target(job), job.get('origin_cwd'))
+
+
+def previous_snapshot_job(table, value, state):
+    if value is None or state in TERMINAL:
+        return None
+    job = json.loads(value)
+    if table == 'jobs':
+        return None if job.get('remote_managed') else job
+    if job['state'] in TERMINAL:
+        return None
+    if table == 'remote_requests':
+        from remote import PENDING
+        if job['state'] not in PENDING:
+            return None
+        job['job_id'] = 'request:' + job['request_id']
+    job['_remote_table'] = table
+    return job
+
+
+def changed_snapshot_sessions(before, jobs, registered):
+    scopes = {i['instance']: (i['session_id'], i['cwd']) for i in registered}
+    sessions = set()
+    for (table, key), (value, detail) in before.items():
+        if table == 'instances':
+            old, new = (value, detail) if value is not None else None, scopes.get(key)
+            if old != new:
+                sessions.update(scope[0] for scope in (old, new) if scope is not None)
+            continue
+        old = previous_snapshot_job(table, value, detail)
+        view_key = (None if table == 'jobs' else table,
+                    'request:' + key if table == 'remote_requests' else key)
+        new = jobs.get(view_key)
+        if snapshot_fields(old) == snapshot_fields(new):
+            continue
+        for job in (j for j in (old, new) if j is not None):
+            sessions.update(job_sessions(job))
+            if job.get('responsible', {}).get('kind') == 'owner':
+                sessions.update(sid for sid, _ in scopes.values())
+    return sessions
+
+
+def snapshot_updates(root, jobs, registered, session, before):
+    if session:
+        sessions = {session}
+    elif before is not None:
+        sessions = changed_snapshot_sessions(before, jobs, registered)
+    else:
+        sessions = {i['session_id'] for i in registered}
+        for job in jobs.values():
+            sessions.update(job_sessions(job))
+        # A finished or removed job can leave a file for an unregistered session.
+        directory = Path(root) / 'obligations'
+        sessions.update(p.stem for p in directory.glob('*.json')
+                        if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', p.stem))
+    if not sessions:
+        return []
+    registered = [i for i in registered if i['session_id'] in sessions]
+    live_instances = {i['instance'] for i in registered if alive(i)}
+    living = {i['session_id'] for i in registered if i['instance'] in live_instances}
+    owner_jobs = [j for j in jobs.values() if j.get('responsible', {}).get('kind') == 'owner' and
+                  (job_target(j) or not (j.get('_remote_table') or j.get('host')))]
+    projects = {}
+    if owner_jobs and registered:
+        # Historical registrations still participate in owner matching.
+        # Git -C cannot succeed in directories that are already gone.
+        existing = [i for i in registered if i['instance'] in live_instances or os.path.isdir(i['cwd'])]
+        projects = project_map(owner_jobs, existing)
+        for i in registered:
+            if i['cwd'] not in projects:
+                projects[i['cwd']] = os.path.realpath(i['cwd'])
     roots = hub_roots(root)
-    projects = project_map(view['jobs'], view['instances'])
-    for sid in ({session} if session else sessions):
-        publish_snapshot(root, sid, dict(generation=view['generation'],
-                                         obligations=obligations(view, sid, roots, projects)))
+    by_session = {}
+    for i in registered:
+        by_session.setdefault(i['session_id'], []).append(i)
+    updates = []
+    for sid in sorted(sessions):
+        view = dict(jobs=jobs.values(), instances=by_session.get(sid, ()))
+        updates.append((sid, obligations(view, sid, roots, projects), sid in living or sid == session))
+    return updates
+
+
+def write_snapshots(root, session=None, *, before=None):
+    generation_sql = 'SELECT generation FROM meta WHERE id=1'
+    with contextlib.closing(read_only(root)) as db:
+        for _ in range(2):
+            db.execute('BEGIN')
+            try:
+                generation = db.execute(generation_sql).fetchone()[0]
+                jobs, registered = snapshot_inputs(db)
+            finally:
+                db.execute('ROLLBACK')
+            updates = snapshot_updates(root, jobs, registered, session, before)
+            if not updates:
+                return
+            with snapshot_lock(root):
+                # A newer writer may have left an unchanged file at its old generation.
+                # Check the ledger again before publishing the surveyed results.
+                if db.execute(generation_sql).fetchone()[0] != generation:
+                    continue
+                failure = None
+                for sid, items, write_empty in updates:
+                    try:
+                        _publish_snapshot(root, sid, dict(generation=generation, obligations=items),
+                                          write_empty=write_empty)
+                    except (OSError, ValueError) as exc:
+                        if failure is None:
+                            failure = exc
+                if failure is not None:
+                    raise failure
+                return
+    raise OSError('스냅숏 조사 중 장부 변경')
 
 
 def load_obligations(root, sid):
