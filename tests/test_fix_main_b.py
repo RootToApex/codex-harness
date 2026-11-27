@@ -112,6 +112,7 @@ class MainFixTests(unittest.TestCase):
         store = mock.Mock()
         store.get.return_value = job
         store.run.return_value = run
+        store.patch_run.side_effect = lambda run_id, **fields: run.update(fields)
         store.transaction.side_effect = contextlib.nullcontext
         store.db.execute.return_value.rowcount = 1
         with mock.patch.object(h, 'save_json') as saved:

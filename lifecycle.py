@@ -560,13 +560,20 @@ def marker_values(root, sid):
         return {}
 
 
-def describe(items, markers=None):
+def describe(items, markers=None, *, prompt=False):
     markers = markers or {}
     counts = {}
     for item in items:
         counts[item['category']] = counts.get(item['category'], 0) + 1
     lines = ['의무 %d건 (%s)' % (len(items), ', '.join('%s %d' % p for p in counts.items()))]
-    for item in items[:20]:
+    visible = items[:20]
+    if prompt:
+        own = [item for item in items if item['category'] in ('내 작업', '인수')]
+        others = [item for item in items if item['category'] not in ('내 작업', '인수')]
+        important = [item for item in others[3:] if markers.get(item['job_id'], {}).get('count', 0) >= 3
+                     or item.get('remote_error') or item.get('apply_recovery')]
+        visible = own + others[:3] + important
+    for item in visible:
         commands = ('wait 또는 handoff --to owner' if item['state'] in ('queued','running') else
                     'resume/close/apply/recover-apply 또는 handoff --to owner')
         if item['category'] == '사용자판단':
@@ -741,7 +748,7 @@ def hook_main(event):
                 markers = marker_values(root, sid)
             except (OSError, ValueError):
                 markers = {}
-            description = describe(value['obligations'], markers)
+            description = describe(value['obligations'], markers, prompt=True)
             message = warning + value.get('warning', '')[:1000] + '\n' + description
             result = {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': message}}
             if event in ('SessionStart', 'UserPromptSubmit'):
@@ -765,7 +772,7 @@ def hook_main(event):
         signal.setitimer(signal.ITIMER_REAL, 0)
         try:
             value = json.loads(snapshot_path(root, sid).read_text())
-            message = '시간 예산 초과, 스냅숏 세대 %s 시점, 이후 변경은 빠졌을 수 있음\n' % value['generation'] + describe(value['obligations'])
+            message = '시간 예산 초과, 스냅숏 세대 %s 시점, 이후 변경은 빠졌을 수 있음\n' % value['generation'] + describe(value['obligations'], prompt=event != 'Stop')
         except (OSError, ValueError, KeyError):
             message = '의무 조회 시간 예산 초과 — 전체: harness.py obligations'
         result = {'systemMessage': message}

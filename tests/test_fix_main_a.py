@@ -182,7 +182,7 @@ class MainFixTests(unittest.TestCase):
         self.assert_check_preparation_failure(required=False)
 
     def test_checks_only_run_for_completed_and_usable_partial_results(self):
-        self.set_checks()
+        self.set_checks(required=False)
         partial = dict(report('partial'), remaining_work=[dict(id='W1', what='남은 파일', criteria=['C1'])])
         question = dict(report('blocked'), blocking_questions=[dict(id='Q1', question='어느 파일인가요?',
                                                                     why='필수 선택', blocks=['C1'])])
@@ -239,8 +239,13 @@ class MainFixTests(unittest.TestCase):
         ]
 
         def passing_check(store, job, run, permissions):
-            return [dict(id=self.check['id'], actor='harness', command=self.check['command'],
-                         change_hash=job['change_hash'], exit_code=0, passed=True)]
+            records = [dict(id=self.check['id'], actor='harness', command=self.check['command'],
+                            change_hash=job['change_hash'], exit_code=0, passed=True,
+                            run_id=run['run_id'], workspace_snapshot_hash=job['checkpoint_hash'])]
+            store.patch_run(run['run_id'], check_confirmation=dict(
+                change_hash=job['change_hash'], checkpoint_hash=job['checkpoint_hash'],
+                records_hash=h.digest(h.canonical(records))))
+            return records
 
         for reason, value, kwargs in cases:
             with self.subTest(reason=reason):
@@ -309,20 +314,29 @@ class MainFixTests(unittest.TestCase):
                                                stdout='{"type":"thread.started","thread_id":"thread"}\n' + bad_evidence)
 
         self.set_checks()
+        self.assert_execution_and_recovery('legacy without check result', report(), {},
+                                           ('review_ready', 'completed'), ('awaiting_continue', 'checks_failed'),
+                                           legacy=True)
         self.assert_execution_and_recovery('no check result', report(), {},
-                                           ('review_ready', 'completed'), ('awaiting_continue', 'checks_failed'))
+                                           ('awaiting_continue', 'checks_failed'), ('awaiting_continue', 'checks_failed'))
         failed = [dict(id='verify', actor='harness', passed=False)]
         self.assert_execution_and_recovery('failed required check', report(), {},
                                            ('awaiting_continue', 'checks_failed'),
                                            ('awaiting_continue', 'checks_failed'), checks=failed)
         stale = [dict(id='verify', actor='harness', passed=True, change_hash='old')]
-        self.assert_execution_and_recovery('stale check result', report(), {},
+        self.assert_execution_and_recovery('legacy stale check result', report(), {},
                                            ('review_ready', 'completed'),
+                                           ('awaiting_continue', 'checks_failed'), checks=stale, legacy=True)
+        self.assert_execution_and_recovery('stale check result', report(), {},
+                                           ('awaiting_continue', 'checks_failed'),
                                            ('awaiting_continue', 'checks_failed'), checks=stale)
         fingerprint = self.store.get('job')['change_hash']
         matching = [dict(id='verify', actor='harness', passed=True, change_hash=fingerprint)]
-        self.assert_execution_and_recovery('current check result', report(), {},
+        self.assert_execution_and_recovery('legacy current check result', report(), {},
                                            ('review_ready', 'completed'), ('review_ready', 'completed'),
+                                           checks=matching, legacy=True)
+        self.assert_execution_and_recovery('unconfirmed current check result', report(), {},
+                                           ('awaiting_continue', 'checks_failed'), ('awaiting_continue', 'checks_failed'),
                                            checks=matching)
 
     def test_cancel_readers_keep_legacy_triggers_and_final_reason(self):
@@ -351,7 +365,7 @@ class MainFixTests(unittest.TestCase):
                 self.assertEqual((final['state'], final['reason']), (state, reason))
 
     def assert_execution_and_recovery(self, name, value, worker_args, execute_expected, recovery_expected,
-                                      *, stdout=None, checks=()):
+                                      *, stdout=None, checks=(), legacy=False):
         def worker(cmd, *, raw, **kwargs):
             result = self.worker(value, **worker_args)(cmd, raw=raw, **kwargs)
             if stdout is not None:
@@ -363,6 +377,10 @@ class MainFixTests(unittest.TestCase):
                 self.job = self.store.patch('job', thread_id='thread')
                 with self.store.transaction():
                     h.enqueue(self.store, self.job, self.input)
+                    if legacy:
+                        run = self.store.run(self.job['latest_run_id'])
+                        run.pop('check_confirmation_version', None)
+                        self.store.put_run(run)
                 with mock.patch.object(h, 'run_harness_checks', return_value=list(checks)):
                     if recovery:
                         h.materialize_raw(self.store, self.job)
@@ -375,3 +393,6 @@ class MainFixTests(unittest.TestCase):
                     else:
                         final = self.execute(worker)
                 self.assertEqual((final['state'], final['reason']), expected)
+                if name == 'different thread':
+                    self.assertEqual(final['thread_id'], 'thread')
+                    self.assertEqual(self.store.run(final['latest_run_id'])['observed_thread_id'], 'other')

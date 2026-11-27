@@ -429,7 +429,8 @@ def reconcile_job(store, job_id):
     with store.transaction():
         store.db.execute("UPDATE requests SET status='recovering' WHERE request_id=? AND op_id=?", (row[1], row[2]))
     if row[3] == 'accepted':
-        h.complete_apply(store, job_id, token, {}, 0, extra=dict(interrupted=True, started=False))
+        h.complete_apply(store, job_id, token, {}, 0,
+                         extra=dict(interrupted=True, started=False, reason_code='apply_not_started'))
         return
     job = store.get(job_id)
     try:

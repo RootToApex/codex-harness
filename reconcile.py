@@ -189,6 +189,8 @@ def reconcile_items(store, stage, items, attempt, deadline, *, cursor_stage=None
             with reconcile_budget(deadline):
                 attempt(item, deadline)
         except Exception as exc:
+            if getattr(store, 'reconciling', False):
+                store.reconcile_item_failures.add((stage, item))
             # The alarm has fired; leave time for the failure/cursor commit.
             h.signal.setitimer(h.signal.ITIMER_REAL, 0)
             with store.transaction():
@@ -443,6 +445,8 @@ def reconcile_planned(store, rid, deadline):
     res=resource(store,rid)
     if res['state']!='planned' or retire_foreign_resources(store, res):
         return
+    if execution_pending(store, 'run_id', res['owner_run']):
+        return
     ident=res['identity'] or {}
     if res['kind'] in ('temporary','workspace','check_copy'):
         path=Path(ident['path'])
@@ -543,11 +547,7 @@ def reconcile_running(store, job_id, deadline):
     raw=Path(run['artifact_dir'])
     stdout=(raw/'stdout.jsonl').read_text(errors='replace') if (raw/'stdout.jsonl').exists() else ''
     parsed=h._parse_result(stdout)
-    mismatch=(run.get('sequence',1)>1 and parsed['thread_id'] and parsed['thread_id']!=job.get('thread_id'))
-    old_thread=job.get('thread_id')
-    h.recover_run_record(store,job,run,'supervisor_lost')
-    if mismatch:
-        store.patch(job_id,thread_id=old_thread)
+    mismatch=h.recover_run_record(store,job,run,'supervisor_lost')
     if 'outputs' not in run and h.run_outputs(run).exists():
         run=store.patch_run(run['run_id'],outputs=h.collect_outputs(run))
     violations=h.preserve(store,store.get(job_id),run)
@@ -577,8 +577,7 @@ def reconcile_running(store, job_id, deadline):
                'idle_timeout','total_timeout','usage_limit','transient_error'} else 'failed')
     if state=='review_ready':
         verification=job.get('verification',[])
-        passed={v['id'] for v in verification if v.get('passed') and v.get('change_hash')==job.get('change_hash')}
-        if any(c['required'] and c['actor']=='harness' and c['id'] not in passed for c in job['instruction']['checks']):
+        if h.missing_harness_checks(job,run,verification,legacy_phase='recovery'):
             state,reason='awaiting_continue','checks_failed'
     store.patch(job_id,summary=(report.get('summary','')[:600] if isinstance(report,dict) else ''),
                 blocking_questions=(report.get('blocking_questions',[]) if isinstance(report,dict) else []),
@@ -673,6 +672,10 @@ def reconcile_resource(store, rid, deadline):
     if res['state']=='released' or retire_foreign_resources(store, res) or not run_finished(store,res):
         return
     job=store.get(res['job_id'])
+    workspace = res['kind'] in ('workspace', 'worktree')
+    if execution_pending(store, 'job_id' if workspace else 'run_id',
+                         res['job_id'] if workspace else res['owner_run']):
+        return
     ident=res['identity'] or {}
     if res['kind'] in ('workspace','worktree') and job['state'] in h.RESUMABLE and h.resumable(job):
         resource_state(store,rid,'retained_for_resume')
@@ -834,13 +837,22 @@ def reconcile_registration(store, label, owner):
         return
     if foreign_run(store, run_id):
         return
-    # finish publishes execution evidence after the state transition. Let that
-    # exact supervisor finish before removing its launchd registration.
-    if h.same_process(store.run(run_id).get('supervisor')):
+    run = store.run(run_id)
+    if run.get('execution_published') is False or h.same_process(run.get('supervisor')):
         return
     result=h.coalition.launchctl('remove',label,timeout=command_timeout())
     if result.returncode not in (0,3,113) and 'Could not find' not in result.stderr:
         raise OSError('launchctl remove: '+result.stderr)
+
+
+EXECUTION_PENDING = "json_extract(data,'$.execution_published')=0"
+EXECUTION_STAGE = -1
+
+
+def execution_pending(store, key, value):
+    return store.db.execute(
+        'SELECT 1 FROM runs WHERE ' + EXECUTION_PENDING + (' AND job_id=?' if key == 'job_id' else ' AND run_id=?')
+        + ' LIMIT 1', (value,)).fetchone() is not None
 
 
 def reconcile_stage(store, stage, deadline):
@@ -860,17 +872,26 @@ def reconcile_stage(store, stage, deadline):
         items=[r[0] for r in store.db.execute('SELECT id FROM resources WHERE '+query)]
         fn=reconcile_planned if stage==3 else reconcile_resource
         if stage==4:
+            runs = [row[0] for row in store.db.execute('SELECT run_id FROM runs WHERE ' + EXECUTION_PENDING)]
+            def publish(run_id, end):
+                if not foreign_run(store, run_id):
+                    h.publish_execution(store, run_id)
+            published = reconcile_items(store, EXECUTION_STAGE, runs, publish,
+                                        min(deadline, time.monotonic() + 1))
             # Keep baseline progress independent of resource and launchd IDs.
             baseline_deadline=min(deadline,time.monotonic()+1)
             baselines=retention.candidates(store,deadline)
             def prune(key,end):
-                result=retention.prune_baseline(store,key[len('baseline:'):],end)
+                job_id = key[len('baseline:'):]
+                if execution_pending(store, 'job_id', job_id):
+                    return
+                result=retention.prune_baseline(store,job_id,end)
                 if result['status']=='error':
                     raise h.HarnessError(result['reason'])
             pruned=reconcile_items(store,stage,baselines,prune,baseline_deadline,
                                    cursor_stage=retention.BASELINE_CURSOR_STAGE)
             if time.monotonic()>=deadline:
-                return pruned
+                return published + pruned
             if getattr(store,'reconciling',False):
                 signal.setitimer(signal.ITIMER_REAL,max(.001,deadline-time.monotonic()))
             registrations=registered_runs(store)
@@ -880,7 +901,7 @@ def reconcile_stage(store, stage, deadline):
                     reconcile_registration(store,key,registrations[key])
                 else:
                     fn(store,key,end)
-            return pruned+reconcile_items(store,stage,items,attempt,deadline)
+            return published+pruned+reconcile_items(store,stage,items,attempt,deadline)
         return reconcile_items(store,stage,items,lambda key,end:fn(store,key,end),deadline)
     if stage==5:
         items=[j['job_id'] for j in store.jobs() if j['state'] not in h.TERMINAL and not j.get('remote_managed')]
@@ -909,8 +930,10 @@ def _reconcile(store):
         def timeout(*_): raise ReconcileBudget('정리기 시간 상한')
         signal.signal(signal.SIGALRM,timeout)
         overall=time.monotonic()+50
+        retry_at = time.time() + 60  # launchd StartInterval
         store.reconciling=True
         store.reaped_cycle={}
+        store.reconcile_item_failures=set()
         previous_timeout=store.db.execute('PRAGMA busy_timeout').fetchone()[0]
         store.db.execute('PRAGMA busy_timeout=100')
         visited=[]; errors={}
@@ -932,4 +955,8 @@ def _reconcile(store):
             signal.signal(signal.SIGALRM,old_handler)
             store.reconciling=False
             store.db.execute('PRAGMA busy_timeout=%d'%previous_timeout)
-        return dict(visited=visited,errors=errors)
+        pending, repeated = store.db.execute(
+            'SELECT count(*),count(CASE WHEN failures>=3 THEN 1 END) FROM reconcile_failures').fetchone()
+        return dict(visited=visited,errors=errors,item_failures=dict(
+            current=len(store.reconcile_item_failures), pending=pending, consecutive_at_least_three=repeated,
+            next_retry_at=retry_at if pending else None))

@@ -359,15 +359,16 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.store.get(job['job_id'])['responsible']['id'],'other')
 
     def test_hook_json_limits_next_turn_and_full_obligations(self):
+        jobs = []
         with self.store.transaction():
             for index in range(100):
-                self.job(instruction={'title':'긴 제목'*100}, state='running' if index%2 else 'failed')
+                job = self.job(instruction={'title':'긴 제목'*100}, state='running' if index%2 else 'failed')
+                jobs.append(job['job_id'])
         for script,event in [('stop','Stop'),('session_start','SessionStart'),('user_prompt_submit','UserPromptSubmit')]:
             output=subprocess.run([sys.executable,str(ROOT/'tests/run_session_fixture.py'),event], env=self.env,
                 input=json.dumps(dict(session_id=self.sid,hook_event_name=event,transcript_path='/unused',stop_hook_active=True)),
                 text=True,capture_output=True,timeout=5)
             self.assertEqual((output.returncode,output.stderr),(0,''))
-            self.assertLess(len(output.stdout),10000)
             value=json.loads(output.stdout)
             if event == 'UserPromptSubmit':
                 self.assertEqual(value,{})
@@ -375,7 +376,12 @@ class LedgerTests(unittest.TestCase):
             message=value.get('reason') or value['hookSpecificOutput']['additionalContext']
             self.assertIn('100건',message)
             self.assertIn('harness.py obligations',message)
-            self.assertLessEqual(len(message.splitlines()),23)
+            if event == 'Stop':
+                self.assertLess(len(output.stdout),10000)
+                self.assertLessEqual(len(message.splitlines()),23)
+            else:
+                for job_id in jobs:
+                    self.assertIn(job_id, message)
         value=subprocess.run([sys.executable,str(ROOT/'tests/run_session_fixture.py'),'harness','obligations','--session',self.sid],
                              env=self.env,text=True,capture_output=True)
         self.assertEqual(len(json.loads(value.stdout)['obligations']),100)

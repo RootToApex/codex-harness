@@ -579,9 +579,10 @@ class HarnessTests(unittest.TestCase):
         answer = self.base / 'answer.txt'
         answer.write_text('이어서 조사합니다', encoding='utf-8')
         rejected = self.cli('resume', job, '--input', str(answer), expect=2)
-        for hint in ('review_ready', 'apply', 'close', 'parent_job_id', 'start',
-                     'close --outcome superseded --successor'):
-            self.assertIn(hint, rejected['reason'])
+        self.assertIn('review_ready', rejected['reason'])
+        for hint in ('apply JOB --reviewed-hash', 'parent_job_id', 'start --instruction',
+                     'close JOB --outcome superseded --successor'):
+            self.assertIn(hint, rejected['next'])
 
     def test_resume_input_requires_answer_file_path(self):
         job = self.start('question')
@@ -612,9 +613,10 @@ class HarnessTests(unittest.TestCase):
         job = self.start('partial')
         self.assertEqual(self.wait(job)['state'], 'awaiting_continue')
         rejected = self.cli('close', job, '--outcome', 'accepted', '--note', '부분 채택', expect=2)
-        for hint in ('awaiting_continue', 'rejected', 'superseded',
-                     'result --reviewed', 'apply --partial --remaining dropped --note'):
-            self.assertIn(hint, rejected['reason'])
+        self.assertIn('awaiting_continue', rejected['reason'])
+        for hint in ('--outcome rejected', '--outcome superseded', 'result JOB --reviewed',
+                     'apply JOB --reviewed-hash', '--partial --remaining', '--note'):
+            self.assertIn(hint, rejected['next'])
         self.assertEqual(self.db_job(job)['state'], 'awaiting_continue')
 
     def test_resume_reason_matches_report(self):

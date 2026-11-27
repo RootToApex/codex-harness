@@ -160,7 +160,7 @@ def display(store, job):
 def check_owner(value, who, epoch, taking=False):
     owner = value['responsible']
     if owner['epoch'] != epoch:
-        raise h.HarnessError('epoch 불일치', 4, value.get('job_id'))
+        raise h.HarnessError('epoch 불일치', 4, value.get('job_id'), reason_code='stale_revision_or_epoch')
     if taking:
         if owner['kind'] != 'owner':
             raise h.HarnessError('주인 없는 작업만 인수 가능', 2, value.get('job_id'))
@@ -179,6 +179,8 @@ def caller(store):
 
 def save_payload(args, who, saved=None):
     options = vars(args).copy()
+    if args.command == 'close' and options.get('verification') is None:
+        options.pop('verification', None)
     files = {}
     for name in ('instruction','input','verification'):
         if options.get(name):
@@ -225,7 +227,7 @@ def _begin(store, host, args, who, local=None):
                     raise h.HarnessError('원격 호스트 불일치', 2)
                 check_owner(job, who, args.expect_epoch)
                 if job['revision'] != args.expect_revision:
-                    raise h.HarnessError('revision 불일치', 4, args.job_id)
+                    raise h.HarnessError('revision 불일치', 4, args.job_id, reason_code='stale_revision_or_epoch')
                 fence = store.db.execute('SELECT stage FROM remote_fences WHERE job_id=?', (args.job_id,)).fetchone()
                 if fence and fence[0] != 'done':
                     raise h.HarnessError('원격 펜스 올리는 중', 4, args.job_id)
@@ -233,6 +235,11 @@ def _begin(store, host, args, who, local=None):
                     raise h.HarnessError('진행 중 명령 있음', 4, args.job_id)
         except h.HarnessError as exc:
             result = display(store,job) if job else dict(job_id=exc.job_id,state='error')
+            if job:
+                result['job_reason'] = result.get('reason')
+            if job and exc.reason_code:
+                result.update(reason_code=exc.reason_code, next=h.next_job_commands(
+                    job['state'], reason_code=exc.reason_code))
             result.update(rejected=True,code=exc.code,reason=str(exc))
             store.db.execute('INSERT INTO requests(request_id,command,fingerprint,status,result,job_id) VALUES(?,?,?,?,?,?)',
                 (args.request_id,args.command,fingerprint,'finished',json.dumps(result),exc.job_id))
@@ -253,9 +260,14 @@ def _begin(store, host, args, who, local=None):
 def update_job(store, job, result):
     # Never copy responsibility or local matching fields from the execution host.
     revision = result.get('revision')
-    if isinstance(revision,int) and revision >= job.get('revision',0):
+    command_error = result.get('rejected') or result.get('code')
+    if (isinstance(revision,int) and revision >= job.get('revision',0)
+            and (not command_error or 'job_reason' in result)):
         snapshot = {k:v for k,v in result.items() if k not in
-                    ('code','rejected','request_id','request_status','interrupted','started','responsible')}
+                    ('code','rejected','request_id','request_status','interrupted','started','responsible',
+                     'job_reason','reason_code','next','job_state','storage_error')}
+        if command_error:
+            snapshot['reason'] = result['job_reason']
         job.update(state=result.get('state',job.get('state')),revision=revision,remote_result=snapshot)
     job.update(last_checked=time.time(),remote_error=None)
     put(store,'remote_jobs',job)
@@ -520,7 +532,8 @@ def execute(store, host, argv):
                 raise h.HarnessError('원격 호스트 불일치',2)
             return send(store,args.request_id,query=True)
         if args.command=='wait':
-            return wait(store,host,args,who)
+            result, code = wait(store,host,args,who)
+            return (h.brief_wait(result) if args.brief else result), code
         code = 0
         try:
             refresh(store,host)

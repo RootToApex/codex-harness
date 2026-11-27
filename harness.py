@@ -47,6 +47,7 @@ TERMINAL = {'applied', 'closed', 'cancelled'}
 RESUMABLE = {'awaiting_input', 'awaiting_continue'}
 WAIT_RETURN = TERMINAL | RESUMABLE | {'review_ready', 'failed', 'apply_interrupted', 'awaiting_resume'}
 OCCUPIES_SLOT = {'running'}
+CHECK_CONFIRMATION_VERSION = 1
 PASS_ENV = ('PATH', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
             'TERM', '__CF_USER_TEXT_ENCODING')
 SECRET_HOME = ('.ssh', '.config/gh', 'Library/Keychains', '.aws', '.docker',
@@ -102,10 +103,11 @@ class StaleRun(Exception):
 
 
 class HarnessError(Exception):
-    def __init__(self, reason, code=1, job_id=None, *, next_action=None):
+    def __init__(self, reason, code=1, job_id=None, *, next_action=None, reason_code=None):
         super().__init__(reason)
         self.code, self.job_id = code, job_id
         self.next_action = next_action
+        self.reason_code = reason_code
 
 
 def canonical(value):
@@ -1048,7 +1050,8 @@ class Store:
                     job[field] = original[field]
             if not original.get('remote_managed'):
                 original.setdefault('responsible', {'kind': 'session', 'id': None})['epoch'] = row[2]
-            fields = {'state', 'reason', 'responsible', 'reviewed_hash', 'bundle_path', 'change_hash', 'apply_result'}
+            fields = {'state', 'reason', 'responsible', 'reviewed_hash', 'bundle_path', 'change_hash',
+                      'apply_result', 'cancel_requested'}
             fields.update(key for key in original.keys() | job.keys() if key.startswith('legacy_'))
             if app:
                 fields.add('steer_sequence')
@@ -1121,6 +1124,7 @@ class Store:
                'artifact_dir': str(raw), 'model': job['instruction']['model'],
                'model_reason': job['instruction']['model_reason'],
                'reasoning_effort': job['instruction']['reasoning_effort'], 'thread_id': job.get('thread_id'),
+               'check_confirmation_version': CHECK_CONFIRMATION_VERSION,
                'cli_version': cli_version,
                'usage': {'values': None, 'source': None, 'completeness': 'unknown', 'aggregate': False},
                'report_repair_errors': job.get('report_errors', []) if job.get('reason') == 'report_contract' else []}
@@ -1151,9 +1155,21 @@ def snapshot(root, scopes=None):
     """
     root = Path(root)
     result = {}
-    if not root.exists():
+
+    def scan_error(exc):
+        rel = Path(exc.filename or root).relative_to(root).as_posix()
+        if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            raise HarnessError('탐색 중 원본 변경: ' + rel, 4) from exc
+        raise HarnessError('디렉터리 탐색 실패: ' + rel + ': ' + str(exc.strerror), 4) from exc
+
+    try:
+        root.lstat()
+    except FileNotFoundError:
         return result
-    for directory, dirs, files in os.walk(root, followlinks=False):
+    except OSError as exc:
+        scan_error(exc)
+
+    for directory, dirs, files in os.walk(root, onerror=scan_error, followlinks=False):
         d = Path(directory)
         dirs[:] = sorted(dirs)
         for name in list(dirs):
@@ -1175,15 +1191,20 @@ def snapshot(root, scopes=None):
             rel = p.relative_to(root).as_posix()
             if rel == '.git' or (scopes is not None and not in_scope(rel, scopes)):
                 continue
-            s = p.lstat()
-            if stat.S_ISLNK(s.st_mode):
-                result[rel] = {'kind': 'symlink', 'target': os.readlink(p)}
-            elif not stat.S_ISREG(s.st_mode):
-                result[rel] = {'kind': 'special'}
-            elif secret_path(rel):
-                result[rel] = {'kind': 'forbidden'}
-            else:
-                result[rel] = read_entry(root, rel)
+            try:
+                s = p.lstat()
+                if stat.S_ISDIR(s.st_mode):
+                    raise HarnessError('탐색 중 원본 변경: ' + rel, 4)
+                if stat.S_ISLNK(s.st_mode):
+                    result[rel] = {'kind': 'symlink', 'target': os.readlink(p)}
+                elif not stat.S_ISREG(s.st_mode):
+                    result[rel] = {'kind': 'special'}
+                elif secret_path(rel):
+                    result[rel] = {'kind': 'forbidden'}
+                else:
+                    result[rel] = read_entry(root, rel)
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise HarnessError('탐색 중 원본 변경: ' + rel, 4) from exc
     return result
 
 
@@ -1322,7 +1343,12 @@ def prepare(store, job):
         if entry['kind'] == 'file':
             restore_entry(work, rel, entry)
     prepare_write_parents(work, ins)
-    if baseline != snapshot(target, scopes):
+    current = snapshot(target, scopes)
+    try:
+        check_directory_identity(target, job['target_identity'])
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise HarnessError('준비 중 원본 변경: .', 4) from exc
+    if baseline != current:
         raise HarnessError('준비 중 원본 변경', 4)
     (work / '.harness-tmp').mkdir()
     for check in ins.get('checks', []):
@@ -1731,6 +1757,8 @@ def run_harness_checks(store, job, run, permissions):
         return []
     if not job['instruction']['checks']:
         return []
+    store.patch_run(run['run_id'], check_confirmation_version=CHECK_CONFIRMATION_VERSION,
+                    check_confirmation=None)
     copied = job
     preparation_error = None
     if any(check['actor'] == 'harness' for check in job['instruction']['checks']):
@@ -1764,6 +1792,7 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
         receipt = work / '.harness-tmp' / (prefix + '-' + uuid.uuid4().hex + '.json')
         record = {'id': check['id'], 'actor': 'harness', 'command': check['command'],
                   'cwd': str(work / check['cwd']), 'change_hash': job['change_hash'],
+                  'run_id': run['run_id'],
                   'environment': {'sandbox': True, 'mode': 'edit', 'network': False},
                   'exit_code': None, 'passed': False, 'started': time.time(),
                   'duration_seconds': None,
@@ -1877,6 +1906,7 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
         store.patch(job['job_id'], verification=records)
     # A check may write within edit permissions. Its result cannot certify a
     # different tree from the already preserved change bundle.
+    confirmed = False
     if preparation_error is None and any(c['actor'] == 'harness' for c in job['instruction']['checks']):
         try:
             unchanged = digest(canonical(snapshot(work))) == job['checkpoint_hash']
@@ -1892,9 +1922,52 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
         for index, record in enumerate(records):
             if record['actor'] == 'harness':
                 save_json(raw / ('check-' + str(index) + '.json'), record)
+        confirmed = not tree_error
     if any(record['actor'] == 'harness' for record in records):
         write_manifest(raw, run)
+    with store.transaction():
+        store.patch(job['job_id'], verification=records)
+        if confirmed:
+            store.patch_run(run['run_id'], check_confirmation={
+                'change_hash': job['change_hash'], 'checkpoint_hash': job['checkpoint_hash'],
+                'records_hash': digest(canonical(records))})
     return records
+
+
+def missing_harness_checks(job, run, records, *, legacy_phase='apply'):
+    required = [check for check in job.get('instruction', {}).get('checks', [])
+                if check['required'] and check['actor'] == 'harness']
+    if not required:
+        return []
+    if 'check_confirmation_version' not in run:
+        # Existing runs predate the confirmation protocol. Preserve each
+        # entry point's original interpretation of those records.
+        if legacy_phase == 'execute':
+            failed = {record.get('id') for record in records
+                      if record.get('actor') == 'harness' and not record.get('passed')}
+            return [check['id'] for check in required if check['id'] in failed]
+        candidates = [record for record in records if record.get('change_hash') == job.get('change_hash')]
+        if legacy_phase == 'recovery':
+            passed = {record.get('id') for record in candidates if record.get('passed')}
+            return [check['id'] for check in required if check['id'] not in passed]
+        return [check['id'] for check in required if not any(
+            record.get('id') == check['id'] and record.get('actor') == 'harness'
+            and record.get('command') == check['command'] and record.get('passed') is True
+            and record.get('exit_code') == 0 and not record.get('error') for record in candidates)]
+    confirmation = run.get('check_confirmation')
+    checkpoint = job.get('checkpoint_hash')
+    if not (run['check_confirmation_version'] == CHECK_CONFIRMATION_VERSION
+            and checkpoint and isinstance(confirmation, dict) and confirmation.get('checkpoint_hash') == checkpoint
+            and confirmation.get('change_hash') == job.get('change_hash')
+            and confirmation.get('records_hash') == digest(canonical(records))):
+        return [check['id'] for check in required]
+    passed = {(record['id'], tuple(record['command'])) for record in records
+              if record.get('actor') == 'harness' and record.get('passed') is True
+              and record.get('exit_code') == 0 and not record.get('error') and not record.get('workspace_error')
+              and record.get('run_id') == job['latest_run_id'] == run['run_id']
+              and record.get('change_hash') == job.get('change_hash')
+              and record.get('workspace_snapshot_hash') == checkpoint}
+    return [check['id'] for check in required if (check['id'], tuple(check['command'])) not in passed]
 
 
 def resumable(job):
@@ -1934,19 +2007,28 @@ def finish(store, job_id, state, reason, run_id=None, *, cli_version=None):
         store.put(job)
         store.db.execute("UPDATE resources SET state=? WHERE job_id=? AND kind IN ('workspace','worktree')",
                          ('retained_for_resume' if state in RESUMABLE else 'live', job_id))
-    run = store.run(run_id)
-    facts = {'job_id': job_id, 'run_id': run_id, 'thread_id': job.get('thread_id'),
+        run = store.run(run_id)
+        store.patch_run(run_id, execution_facts=execution_facts(store, job, run, cli_version),
+                        execution_published=False, cleanup=job['cleanup'])
+    publish_execution(store, run_id)
+    return True
+
+
+def execution_facts(store, job, run, cli_version):
+    facts = {'job_id': job['job_id'], 'run_id': run['run_id'], 'thread_id': job.get('thread_id'),
              'model_reason': run.get('model_reason'), 'model': run.get('model'),
              'reasoning_effort': run.get('reasoning_effort'),
              'cli_version': cli_version if cli_version is not None else run.get('cli_version'),
-             'state': state, 'exit_code': run.get('exit_code'), 'events': run.get('events', []),
-             'stop_reason': reason, 'timing': {'started': run.get('started'), 'ended': run.get('ended')},
+             'state': job['state'], 'exit_code': run.get('exit_code'), 'events': run.get('events', []),
+             'stop_reason': job['reason'], 'timing': {'started': run.get('started'), 'ended': run.get('ended')},
              'actual_changes': job.get('actual_changes', []), 'scope_check': job.get('scope_check'),
              'change_hash': job.get('change_hash'), 'verification': job.get('verification', []),
              'usage': run['usage'], 'outputs': run.get('outputs'),
              'artifact_paths': {'raw': run['artifact_dir'], 'bundle': job.get('bundle_path'),
                                 'outputs': str(run_outputs(run))},
              'cleanup': job.get('cleanup'), 'preservation': job.get('preservation')}
+    if 'observed_thread_id' in run:
+        facts['observed_thread_id'] = run['observed_thread_id']
     if run.get('tmp_slot'):
         facts['tmp_slot'] = Path(run['tmp_slot']['path']).name
     if app_transport.transport(job) == app_transport.NAME:
@@ -1955,9 +2037,14 @@ def finish(store, job_id, state, reason, run_id=None, *, cli_version=None):
             facts['startup_config'] = app_transport.STARTUP_EVIDENCE
         if 'stderr_tail' in run:
             facts['stderr_tail'] = run['stderr_tail']
-    save_json(Path(run['artifact_dir']) / 'execution.json', facts)
-    store.patch_run(run_id, cleanup=job.get('cleanup'))
-    return True
+    return facts
+
+
+def publish_execution(store, run_id):
+    run = store.run(run_id)
+    if run.get('execution_published') is False:
+        save_json(Path(run['artifact_dir']) / 'execution.json', run['execution_facts'])
+        store.patch_run(run_id, execution_published=True)
 
 
 def run_outputs(run):
@@ -2141,7 +2228,7 @@ def execute(store, job):
                                         (job['job_id'], run['sequence'] - 1)).fetchone()
             if previous:
                 prior = store.run(previous[0])
-                prior_reason = prior.get('stop_reason')
+                prior_reason = (prior.get('execution_facts') or {}).get('stop_reason', prior.get('stop_reason'))
                 with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
                     prior_reason = read_json(Path(prior['artifact_dir']) / 'execution.json')['stop_reason']
                 if prior_reason == 'report_contract':
@@ -2174,13 +2261,15 @@ def execute(store, job):
         stdout = (raw / 'stdout.jsonl').read_text(errors='replace')
         stderr = (raw / 'stderr.txt').read_text(errors='replace')
         parsed = _parse_result(stdout)
-        thread = parsed['thread_id'] or job.get('thread_id')
-        if run['sequence'] > 1 and parsed['thread_id'] and parsed['thread_id'] != job['thread_id']:
+        observed_thread = parsed['thread_id']
+        thread, mismatch = execution_thread(job, run, observed_thread)
+        if mismatch:
             stop = 'thread_mismatch'
         usage = ({'values': parsed['usage'], 'source': str(raw / 'stdout.jsonl'),
                   'completeness': 'observed', 'semantics': 'unverified', 'aggregate': False}
-                 if parsed['usage'] is not None else (run['usage'] if app else _record_killed_usage(thread)))
-        store.patch_run(run['run_id'], thread_id=thread, exit_code=rc, stop_reason=stop, ended=time.time(),
+                 if parsed['usage'] is not None else (run['usage'] if app else _record_killed_usage(observed_thread or thread)))
+        store.patch_run(run['run_id'], thread_id=thread, observed_thread_id=observed_thread,
+                        exit_code=rc, stop_reason=stop, ended=time.time(),
                         events=parsed['events'], usage=usage, errors=parsed['errors'])
         if app and stop == app_transport.START_FAILED:
             diagnostic = (app_transport.stderr_tail(stderr)
@@ -2217,8 +2306,8 @@ def execute(store, job):
         if state == 'review_ready' or (state == 'awaiting_continue' and reason in partial_reasons
                                        and latest.get('actual_changes')):
             verification = run_harness_checks(store, latest, run, args)
-        failed = {v['id'] for v in verification if v['actor'] == 'harness' and not v.get('passed')}
-        if state == 'review_ready' and any(c['required'] and c['id'] in failed for c in job['instruction']['checks']):
+        if state == 'review_ready' and missing_harness_checks(
+                latest, store.run(run['run_id']), verification, legacy_phase='execute'):
             state = 'awaiting_continue' if resumable(latest) else 'failed'
             reason = 'checks_failed'
         store.patch_run(run['run_id'], stop_reason=reason, report_error=report_error, verification=verification)
@@ -2377,18 +2466,31 @@ def guarded_popen(store, job, run, kind, command, timeout, **kwargs):
     return proc
 
 
+def execution_thread(job, run, observed):
+    approved = job.get('thread_id')
+    mismatch = bool(run.get('sequence', 1) > 1 and observed and observed != approved)
+    return (approved if mismatch else observed or approved), mismatch
+
+
 def recover_run_record(store, job, run, reason):
     raw = Path(run['artifact_dir'])
     stdout = raw / 'stdout.jsonl'
     parsed = _parse_result(stdout.read_text(errors='replace') if stdout.exists() else '')
-    thread = parsed['thread_id'] or run.get('thread_id') or job.get('thread_id')
+    observed = parsed['thread_id'] or run.get('observed_thread_id')
+    thread, mismatch = execution_thread(job, run, observed)
+    if observed is None and 'observed_thread_id' not in run and (run.get('sequence', 1) == 1 or thread is None):
+        thread = run.get('thread_id') or thread
     usage = ({'values': parsed['usage'], 'source': str(stdout), 'completeness': 'observed',
               'semantics': 'unverified', 'aggregate': False} if parsed['usage'] is not None
-             else (run['usage'] if app_transport.transport(job) == app_transport.NAME else _record_killed_usage(thread)))
-    store.patch_run(run['run_id'], thread_id=thread, ended=time.time(), exit_code=run.get('exit_code'),
-                    stop_reason=run.get('stop_reason') or reason, events=parsed['events'], usage=usage,
+             else (run['usage'] if app_transport.transport(job) == app_transport.NAME
+                   else _record_killed_usage(observed or thread)))
+    store.patch_run(run['run_id'], thread_id=thread, observed_thread_id=observed,
+                    ended=time.time(), exit_code=run.get('exit_code'),
+                    stop_reason='thread_mismatch' if mismatch else run.get('stop_reason') or reason,
+                    events=parsed['events'], usage=usage,
                     errors=parsed['errors'])
     store.patch(job['job_id'], thread_id=thread)
+    return mismatch
 
 
 def summary(store, job):
@@ -2415,6 +2517,11 @@ def summary(store, job):
             'trial_settings': list(TRIAL_SETTINGS)}
     if run.get('tmp_slot'):
         value['tmp_slot'] = Path(run['tmp_slot']['path']).name
+    if 'execution_published' in run:
+        value['execution_published'] = run['execution_published']
+    if job['state'] == 'review_ready' and job.get('actual_changes') == [] and required_external_checks(job):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            value['artifact_hash'] = digest(canonical(external_artifact_manifest(run)))
     if app_transport.transport(job) == app_transport.NAME:
         value.update(transport=app_transport.NAME,
                      active_turn_id=run.get('active_turn') if app_transport.active(job, run) else None,
@@ -2452,6 +2559,8 @@ def request_status(store, request_id):
 
 def request_fingerprint(command, job_id, options):
     arguments = dict(options)
+    if command == 'close' and arguments.get('verification') is None:
+        arguments.pop('verification', None)
     for key in ('instruction', 'input', 'verification'):
         if arguments.get(key):
             try:
@@ -2466,11 +2575,16 @@ def rejection(store, job_id, error, *, steer=False):
               'revision': None, 'responsible': {'kind': 'session', 'id': None, 'epoch': 1}}
     if job_id:
         try:
-            result.update(summary(store, store.get(job_id)))
+            job = store.get(job_id)
+            result.update(summary(store, job))
+            if not steer:
+                result['next'] = next_job_commands(job['state'], job, store, error.reason_code)
         except HarnessError:
             pass
+    result['job_reason'] = result['reason'] if result['state'] != 'error' else None
+    if error.reason_code:
+        result['reason_code'] = error.reason_code
     if steer:
-        result['job_reason'] = result['reason'] if result['state'] != 'error' else None
         if error.next_action:
             result['next'] = error.next_action
     result.update(rejected=True, code=error.code, reason=str(error))
@@ -2543,7 +2657,8 @@ def _accept_request(store, command, job_id, options, action, *, request_id=None,
                         (job_id, expected, expect_epoch)).rowcount
                 if not changed:
                     hint = '입니다. status에서 최신 revision과 epoch를 확인하세요.' if command == 'steer' else ''
-                    raise HarnessError('revision 또는 epoch 불일치' + hint, 4, job_id)
+                    raise HarnessError('revision 또는 epoch 불일치' + hint, 4, job_id,
+                                       reason_code='stale_revision_or_epoch')
                 if store.db.execute('SELECT 1 FROM ops WHERE job_id=?', (job_id,)).fetchone():
                     raise HarnessError('진행 중 명령 있음', 4, job_id)
                 owner = job.get('responsible', {})
@@ -2557,7 +2672,8 @@ def _accept_request(store, command, job_id, options, action, *, request_id=None,
                     raise HarnessError('이 세션이 책임자인 작업만 처분 가능', 2, job_id)
                 if prepare is not None:
                     if job['revision'] != prepared_revision:
-                        raise HarnessError('revision 또는 epoch 불일치', 4, job_id)
+                        raise HarnessError('revision 또는 epoch 불일치', 4, job_id,
+                                           reason_code='stale_revision_or_epoch')
                     if preparation_error is not None:
                         raise preparation_error
                 store.db.execute('INSERT INTO ops(op_id,job_id,command,instance,process,epoch) VALUES(?,?,?,?,?,?)',
@@ -2697,7 +2813,7 @@ def start(store, path, *, request_id=None):
     return result, code
 
 
-def wait_job(store, job_id, timeout=None):
+def wait_job(store, job_id, timeout=None, *, brief=False):
     try:
         who, process = lc.caller(), lc.process_identity()
     except (ValueError, OSError) as exc:
@@ -2712,13 +2828,13 @@ def wait_job(store, job_id, timeout=None):
         store.db.execute('INSERT INTO waiters VALUES(?,?,?,?,?,?)',
             (waiter, job_id, job['latest_run_id'], who['session_id'], who['instance'], json.dumps(process)))
     try:
-        return _wait_job(store, job_id, timeout)
+        return _wait_job(store, job_id, timeout, brief=True) if brief else _wait_job(store, job_id, timeout)
     finally:
         with store.transaction():
             store.db.execute('DELETE FROM waiters WHERE waiter_id=?', (waiter,))
 
 
-def _wait_job(store, job_id, timeout=None):
+def _wait_job(store, job_id, timeout=None, *, brief=False):
     begin = time.monotonic()
     publication_run = None
     while True:
@@ -2742,17 +2858,19 @@ def _wait_job(store, job_id, timeout=None):
                     job = current
         result = summary(store, job)
         if job['state'] in WAIT_RETURN:
-            return result, 0
+            return (brief_wait(result, job, store) if brief else result), 0
         if job['state'] not in ('queued', 'running') or (not publishing and not same_process(job.get('supervisor'))):
             result['reason'] = '감독 프로세스 소실 또는 기록 불일치'
-            return result, 1
+            result['reason_code'] = 'supervisor_lost'
+            result['next'] = next_job_commands(job['state'], job, store, result['reason_code'])
+            return (brief_wait(result, job, store) if brief else result), 1
         now = time.monotonic()
         delay = 0.1
         if timeout is not None:
             remaining = timeout - (now - begin)
             if remaining <= 0:
                 result['reason'] = '아직 실행 중: 대기 시간 초과'
-                return result, 3
+                return (brief_wait(result, job, store) if brief else result), 3
             delay = min(delay, remaining)
         if publishing:
             if publication_run != job['latest_run_id']:
@@ -2760,25 +2878,84 @@ def _wait_job(store, job_id, timeout=None):
                 publication_deadline = now + 120
             elif now >= publication_deadline:
                 result['reason'] = '감독 등록 대기 시간 초과'
-                return result, 3
+                return (brief_wait(result, job, store) if brief else result), 3
             delay = min(delay, publication_deadline - now)
         time.sleep(delay)
 
 
-def next_job_commands(state):
-    return {
-        'queued': 'wait 또는 cancel --reason',
-        'running': 'wait 또는 cancel --reason',
-        'awaiting_input': 'resume --input <답변 파일 경로> 또는 close --outcome rejected --note',
-        'awaiting_continue': ('resume --input <답변 파일 경로> 또는 부분 채택을 위한 '
-                              'result --reviewed 후 apply --partial --remaining dropped --note 및 --reviewed-hash'),
-        'review_ready': ('apply 또는 close --outcome rejected --note를 사용하세요. '
-                         '변경 묶음이 비어 있으면 close --outcome accepted --note를 사용하세요. '
-                         '더 진행하려면 새 작업 지시서에 parent_job_id를 넣어 start를 실행한 뒤 '
-                         'close --outcome superseded --successor <후속 작업 ID>를 사용하세요'),
-        'failed': 'close --outcome failure_acknowledged --note 또는 cancel --reason',
-        'apply_interrupted': 'recover-apply --resume 또는 recover-apply --rollback',
-    }.get(state, 'result 또는 status로 결과를 확인하세요')
+def brief_wait(result, job=None, store=None):
+    value = {key: result.get(key) for key in ('state', 'summary', 'job_id', 'run_id', 'revision',
+                                              'change_hash', 'artifact_paths')}
+    value['epoch'] = (result.get('responsible') or {}).get('epoch', result.get('fence', 1))
+    value['next'] = result.get('next') or next_job_commands(result['state'], job, store)
+    return value
+
+
+def close_outcomes(job):
+    state = job['state']
+    outcomes = {
+        'accepted': {'review_ready'}, 'rejected': {'review_ready'} | RESUMABLE,
+        'superseded': {'review_ready', 'failed'} | RESUMABLE, 'failure_acknowledged': {'failed'},
+    }
+    if job.get('legacy_suspect'):
+        outcomes['rejected'].add('apply_interrupted')
+        outcomes['superseded'].add('apply_interrupted')
+    return [name for name, states in outcomes.items() if state in states]
+
+
+def next_job_commands(state, job=None, store=None, reason_code=None):
+    known = job is not None
+    job = job or {'state': state}
+    evidence = ' --verification <증거 파일>' if required_external_checks(job) else ''
+    if reason_code == 'supervisor_lost':
+        return 'reconcile --once 이후 status JOB으로 감독 손실 판정을 확인'
+    if reason_code == 'cancel_pending':
+        return 'wait JOB 또는 status JOB으로 접수된 취소 결과 확인'
+    if state == 'awaiting_resume':
+        return '허브에서 migrate --dry-run으로 구형 기록 이행 조건 확인'
+    if state in ('queued', 'running'):
+        if job.get('cancel_requested') or job.get('cancel_reason'):
+            return 'wait JOB 또는 status JOB으로 접수된 취소 결과 확인'
+        actions = ['wait JOB', 'cancel JOB --reason <사유>']
+    else:
+        actions = []
+    if state == 'failed' or (state == 'apply_interrupted' and job.get('legacy_suspect')):
+        actions.append('cancel JOB --reason <사유>')
+    if state in RESUMABLE:
+        if reason_code in {'resume_instruction_changed', 'resume_home_changed', 'resume_policy_changed',
+                           'resume_checkpoint_changed'}:
+            actions.append('parent_job_id=JOB인 후속 지시서로 start --instruction <지시서> --request-id <새 ID>')
+        else:
+            prompt = '보고 수정 파일' if job.get('reason') == 'report_contract' else '답변 파일'
+            actions.append('resume JOB --input <%s>' % prompt)
+    if state == 'apply_interrupted':
+        actions.append('recover-apply JOB --resume 또는 --rollback')
+    if state in ('review_ready', 'awaiting_continue'):
+        missing = (known and store is not None and missing_harness_checks(
+            job, store.run(job['latest_run_id']), job.get('verification', [])))
+        if missing:
+            actions.append('필수 harness 검사 %s의 확정 증거 필요' % ', '.join(missing))
+        elif state == 'awaiting_continue' or job.get('actual_changes') != [] or reason_code == 'apply_not_started':
+            if job.get('reviewed_hash') is None or job.get('reviewed_hash') != job.get('change_hash'):
+                actions.append('result JOB --reviewed <change_hash>')
+            partial = (' --partial --remaining <dropped 또는 successor:JOB> --note <사유>'
+                       if state == 'awaiting_continue' else '')
+            actions.append('apply JOB --reviewed-hash <change_hash>' + partial + evidence)
+    for outcome in close_outcomes(job):
+        if outcome == 'accepted' and job.get('actual_changes'):
+            continue
+        args = ' --successor <후속 작업 ID>' if outcome == 'superseded' else ' --note <사유>'
+        close = 'close JOB' if known else 'close'
+        actions.append(close + ' --outcome ' + outcome + args + (evidence if outcome == 'accepted' else ''))
+        if outcome == 'superseded':
+            actions[-1] += ' (parent_job_id=JOB인 후속 지시서를 start --instruction <지시서> --request-id <새 ID>로 접수)'
+    if job.get('legacy_bundle'):
+        actions.append('구형 변경 묶음 처분에는 --keep-current --ack-files <경로 목록> 필요')
+    if reason_code == 'stale_revision_or_epoch':
+        actions.insert(0, '최신 응답 또는 status JOB의 revision·epoch를 확인한 뒤 다시 판단')
+    if actions:
+        return ' / '.join(actions) + '. 변경 명령은 --request-id <새 ID> --expect-revision <revision> --expect-epoch <epoch>'
+    return 'result JOB 또는 status JOB으로 결과 확인'
 
 
 def resume_job(store, job_id, input_path, **request):
@@ -2788,7 +2965,8 @@ def resume_job(store, job_id, input_path, **request):
         job = store.get(job_id)
         state = job['state']
         if state not in RESUMABLE:
-            raise HarnessError(f'이어서 할 수 없는 상태({state})입니다. {next_job_commands(state)}.', 2, job_id)
+            raise HarnessError(f'이어서 할 수 없는 상태({state})입니다.', 2, job_id,
+                               reason_code='legacy_resume' if state == 'awaiting_resume' else 'not_resumable')
         if not resumable(job):
             job.update(state='failed', reason='thread 또는 작업 폴더·checkpoint 유실',
                        cleanup={'ok': False, 'pending': True, 'retained': False, 'reason': '정리 대기'})
@@ -2796,23 +2974,26 @@ def resume_job(store, job_id, input_path, **request):
             store.db.execute("UPDATE resources SET state='live' WHERE job_id=? "
                              "AND kind IN ('workspace','worktree') AND state='retained_for_resume'", (job_id,))
             value = summary(store, job)
-            value.update(rejected=True, code=2)
+            value.update(rejected=True, code=2, job_reason=job['reason'], reason_code='resume_checkpoint_missing',
+                         next=next_job_commands(job['state'], job, store))
             return value
         current = read_json(job['instruction_path'])
         current_hash = (resume_instruction_hash(current) if 'resume_instruction_hash' in job else digest(canonical(current)))
         if current_hash != job.get('resume_instruction_hash', job['instruction_hash']):
-            raise HarnessError('지시서 계약 변경', 4, job_id)
+            raise HarnessError('지시서 계약 변경', 4, job_id, reason_code='resume_instruction_changed')
         if worker_home() != Path(job.get('worker_home', str(worker_home()))):
-            raise HarnessError('일꾼 홈 변경', 4, job_id)
+            raise HarnessError('일꾼 홈 변경', 4, job_id, reason_code='resume_home_changed')
         policy = policy_fingerprint(store, job)
         if not accepted_policy(store, job, policy):
-            raise HarnessError('재개 권한/설정 계약 변경', 4, job_id)
+            raise HarnessError('재개 권한/설정 계약 변경', 4, job_id, reason_code='resume_policy_changed')
         if digest(canonical(snapshot(Path(job['work_dir'])))) != job.get('checkpoint_hash'):
-            raise HarnessError('재개 작업 폴더가 보존 시점과 다름', 4, job_id)
+            raise HarnessError('재개 작업 폴더가 보존 시점과 다름', 4, job_id,
+                               reason_code='resume_checkpoint_changed')
         try:
             Path(input_path).read_text(encoding='utf-8')
         except (OSError, UnicodeError):
-            raise HarnessError('--input에는 읽을 수 있는 답변 파일 경로가 필요합니다.', 2, job_id) from None
+            raise HarnessError('--input에는 읽을 수 있는 답변 파일 경로가 필요합니다.', 2, job_id,
+                               reason_code='resume_input_invalid') from None
         prepare_write_parents(Path(job['work_dir']), job['instruction'])
         job.update(policy_hash=policy, temporary_layout=True)
         result = enqueue(store, job, input_path)
@@ -2843,6 +3024,11 @@ def dispose_job(store, command, job_id, options, **request):
         if command in ('cancel', 'close') and job.get('legacy_bundle') and prepare is None:
             raise HarnessError('이행 뒤 작업이 바뀜: 최신 revision으로 다시 요청', 4, job_id)
         if command == 'cancel':
+            if state == 'cancelled' and cancellation(job)[0]:
+                raise HarnessError('이미 취소된 작업', 2, job_id, reason_code='cancel_pending')
+            if state == 'running' and (job.get('cancel_requested') or job.get('cancel_reason')):
+                return dict(summary(store, job), reason_code='cancel_pending',
+                            next=next_job_commands(state, job, store, 'cancel_pending'))
             if state not in {'queued', 'running', 'review_ready', 'failed'} | RESUMABLE and not (state == 'apply_interrupted' and job.get('legacy_suspect')):
                 raise HarnessError('중단할 수 없는 상태', 2, job_id)
             job.update(cancel_requested=options['reason'], cancel_reason=options['reason'])
@@ -2850,15 +3036,9 @@ def dispose_job(store, command, job_id, options, **request):
                 job.update(state='cancelled', reason=options['reason'])
         elif command == 'close':
             outcome = options['outcome']
-            allowed = {'accepted': {'review_ready'}, 'rejected': {'review_ready'} | RESUMABLE,
-                       'superseded': {'review_ready', 'failed'} | RESUMABLE, 'failure_acknowledged': {'failed'}}
-            if job.get('legacy_suspect'):
-                allowed['rejected'].add('apply_interrupted')
-                allowed['superseded'].add('apply_interrupted')
-            if state not in allowed[outcome]:
-                outcomes = ', '.join(name for name, states in allowed.items() if state in states)
-                hint = f'가능한 --outcome은 {outcomes}입니다. ' if outcomes else ''
-                raise HarnessError(f'닫을 수 없는 상태({state})입니다. {hint}{next_job_commands(state)}.', 2, job_id)
+            if outcome not in close_outcomes(job):
+                raise HarnessError(f'닫을 수 없는 상태({state})입니다. {next_job_commands(state, job, store)}.',
+                                   2, job_id, reason_code='close_outcome_unavailable')
             if outcome == 'accepted' and checked_bundle(job)['entries']:
                 raise HarnessError('변경 묶음이 있는 결과는 apply 필요', 2, job_id)
             if outcome == 'superseded':
@@ -2872,6 +3052,9 @@ def dispose_job(store, command, job_id, options, **request):
                                        f'새 작업 지시서의 parent_job_id에 {job_id}를 넣고 start를 실행하세요.', 2, job_id)
             elif not (options.get('note') or '').strip():
                 raise HarnessError('--note 필요', 2, job_id)
+            if outcome == 'accepted' and required_external_checks(job):
+                verify_evidence(store, job, options.get('verification'), bind_artifacts=True)
+                job = store.get(job_id)
             job.update(state='closed', outcome=outcome, reason=options.get('note') or '후속 작업으로 넘김',
                        disposition=options)
         elif command == 'handoff':
@@ -2920,23 +3103,49 @@ def checked_bundle(job):
     return bundle
 
 
-def verify_evidence(store, job, path):
-    required = {c['id']: c for c in job['instruction']['checks'] if c['required']}
+def required_external_checks(job):
+    return {c['id']: c for c in job.get('instruction', {}).get('checks', [])
+            if c['required'] and c['actor'] in ('hub', 'ci')}
+
+
+def external_artifact_manifest(run):
+    manifest = read_json(Path(run['artifact_dir']) / 'manifest.json')
+    return {'report.json': manifest['report.json'],
+            'outputs': {k: v for k, v in manifest.items() if k.startswith('outputs/')}}
+
+
+def verify_evidence(store, job, path, *, bind_artifacts=False):
+    run = store.run(job['latest_run_id'])
     internal = [v for v in job.get('verification', []) if v.get('actor') == 'harness']
-    for check in required.values():
-        if check['actor'] == 'harness' and not any(
-                v.get('id') == check['id'] and v.get('command') == check['command'] and
-                v.get('change_hash') == job['change_hash'] and v.get('passed') is True and
-                v.get('exit_code') == 0 and not v.get('error') for v in internal):
-            raise HarnessError('필수 harness 검증 미충족: ' + check['id'], 4, job['job_id'])
-    required = {key: c for key, c in required.items() if c['actor'] != 'harness'}
+    missing = missing_harness_checks(job, run, job.get('verification', []))
+    if missing:
+        raise HarnessError('필수 harness 검증 미충족: ' + ', '.join(missing), 4, job['job_id'],
+                           reason_code='harness_evidence_missing')
+    required = required_external_checks(job)
     if not path:
         if required:
-            raise HarnessError('필수 검증 미충족; 지문 연결 외부 증거 필요', 4, job['job_id'])
+            raise HarnessError('필수 검증 미충족; 지문 연결 외부 증거 필요', 4, job['job_id'],
+                               reason_code='external_evidence_missing')
         return internal
     evidence = read_json(path)
-    if evidence.get('change_hash') != job['change_hash'] or evidence.get('job_id') != job['job_id']:
+    if (not isinstance(evidence, dict) or evidence.get('change_hash') != job['change_hash']
+            or evidence.get('job_id') != job['job_id']):
         raise HarnessError('외부 검증 지문/작업 불일치', 4, job['job_id'])
+    if bind_artifacts:
+        try:
+            raw = Path(run['artifact_dir'])
+            artifacts = external_artifact_manifest(run)
+            artifact_hash = digest(canonical(artifacts))
+            verify_manifest(raw)
+            if run.get('outputs') is not None or os.path.lexists(run_outputs(run)):
+                outputs = collect_outputs(run)
+                actual = {'outputs/' + item['path']: item['sha256'] for item in outputs['files']}
+                if outputs['violations'] or actual != artifacts['outputs']:
+                    raise ValueError('outputs 지문 불일치')
+        except (OSError, ValueError, KeyError, TypeError, HarnessError) as exc:
+            raise HarnessError('채택 대상 산출물 확인 실패: ' + str(exc), 4, job['job_id']) from exc
+        if evidence.get('run_id') != run['run_id'] or evidence.get('artifact_hash') != artifact_hash:
+            raise HarnessError('외부 증거 실행/산출물 지문 불일치', 4, job['job_id'])
     passed = set()
     records = evidence.get('checks', [])
     if not isinstance(records, list):
@@ -2946,7 +3155,9 @@ def verify_evidence(store, job, path):
                 not item.get('source') or not item.get('environment') or not isinstance(item.get('command'), list)):
             raise HarnessError('외부 검증 실행 주체/출처/명령/환경 누락', 4, job['job_id'])
         check = required.get(item.get('id'))
-        if check and item.get('command') == check['command'] and item.get('exit_code') == 0 and item.get('passed') is True:
+        if (check and item.get('command') == check['command'] and item.get('exit_code') == 0
+                and item.get('passed') is True
+                and (not bind_artifacts or (item['actor'] == check['actor'] and not item.get('error')))):
             passed.add(item['id'])
     if set(required) - passed:
         raise HarnessError('필수 검증 미충족: ' + ','.join(sorted(set(required) - passed)), 4, job['job_id'])
@@ -3026,7 +3237,8 @@ def recover_apply(store, job_id, direction, **request):
     options = dict(direction=direction)
     def prepare(job):
         if job['state'] != 'apply_interrupted':
-            raise HarnessError('apply_interrupted만 복구 가능', 4, job_id)
+            raise HarnessError('apply_interrupted만 복구 가능', 4, job_id,
+                               reason_code='apply_recovery_unavailable')
         if direction not in ('forward', 'rollback'):
             raise HarnessError('복구 방향 필요', 2, job_id)
         bundle = checked_bundle(job)
@@ -3050,7 +3262,10 @@ def execute_apply(store, job_id, token, options, verification, request, recovery
         if lc.storage_error(exc):
             raise
         code = exc.code if isinstance(exc, HarnessError) else 1
-        result, code = complete_apply(store, job_id, token, {}, code, extra={'reason': str(exc)})
+        extra = {'reason': str(exc)}
+        if isinstance(exc, HarnessError) and exc.reason_code:
+            extra['reason_code'] = exc.reason_code
+        result, code = complete_apply(store, job_id, token, {}, code, extra=extra)
     else:
         fields, code = apply_v2.run(store, job, j, bundle)
         fields['apply_recovery'] = None
@@ -3072,7 +3287,11 @@ def complete_apply(store, job_id, token, fields, code, extra=None):
         # Read the current owner here; never write the pre-admission owner back.
         current = store.patch(job_id, **fields)
         result = summary(store, current)
+        if code or (extra and 'reason' in extra):
+            result['job_reason'] = result['reason']
         result.update(extra or {})
+        if code or result.get('interrupted'):
+            result['next'] = next_job_commands(current['state'], current, store, result.get('reason_code'))
         if code:
             result['code'] = code
             if code == 5:
@@ -3133,6 +3352,7 @@ def parse_args(argv):
                            required=cmd == 'steer')
         if cmd == 'wait':
             a.add_argument('--timeout', type=float)
+            a.add_argument('--brief', action='store_true')
         elif cmd == 'result':
             a.add_argument('--reviewed')
         elif cmd == 'cancel':
@@ -3155,6 +3375,7 @@ def parse_args(argv):
             a.add_argument('--outcome', required=True, choices=['accepted','rejected','superseded','failure_acknowledged'])
             a.add_argument('--successor', nargs='?', const=False)
             a.add_argument('--note')
+            a.add_argument('--verification')
         elif cmd == 'handoff':
             a.add_argument('--to', required=True, choices=['owner'])
             a.add_argument('--note', required=True)
@@ -3246,7 +3467,7 @@ def main(argv=None):
         elif args.command == 'start':
             result, code = start(store, args.instruction, request_id=args.request_id)
         elif args.command == 'wait':
-            result, code = wait_job(store, args.job_id, args.timeout)
+            result, code = wait_job(store, args.job_id, args.timeout, brief=args.brief)
         elif args.command == 'status':
             if args.request_id:
                 result = dict(state='request', reason='', result_path=str(store.root))
@@ -3290,7 +3511,13 @@ def main(argv=None):
                     result = rejection(store, job_id, e, steer=True)
                     result['request_id'] = args.request_id
                 else:
-                    result = summary(store, store.get(job_id))
+                    job = store.get(job_id)
+                    result = summary(store, job)
+                    if args and args.command in ('close', 'resume', 'cancel', 'apply', 'recover-apply'):
+                        reason_code = getattr(e, 'reason_code', None)
+                        if reason_code:
+                            result['reason_code'] = reason_code
+                        result['next'] = next_job_commands(job['state'], job, store, reason_code)
                     result['reason'] = str(e)
             except Exception:
                 pass
@@ -3307,6 +3534,8 @@ def main(argv=None):
                 wake_reconciler(store)
             store.db.close()
         mutation_guard.close()
+    if args and args.command == 'wait' and args.brief and 'epoch' not in result:
+        result = brief_wait(result)
     print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
     return code
 
