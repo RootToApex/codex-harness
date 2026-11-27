@@ -99,6 +99,31 @@ class BrainPolicyTests(unittest.TestCase):
 
 
 class BrainRelayTests(unittest.TestCase):
+    def test_search_widens_once_if_filtering_fills_fewer_than_k(self):
+        import brain_search as b
+        hidden = dict(path='/tmp/.claude/private.md', heading='숨김', start=2, end=5, text='숨김', via='bm25')
+        allowed = dict(hidden, path='/tmp/decision.md', heading='결정', text='검색 결과')
+        index = b.SearchIndex(ROOT, lambda path: not h.secret_path(path))
+        for k, rows, times, limits, timeouts, visible in (
+                (1, [hidden] * 5 + [allowed], (100, 109, 110), [5, 40], [30, 21], True),
+                (1, [allowed] + [hidden] * 5, (100, 110), [5], [30], True),
+                (1, [hidden] * 5 + [allowed], (100, 130, 130), [5], [30], False),
+                (1, [hidden] * 4, (100, 110), [5], [30], False),
+                (50, [hidden] * 399 + [allowed], (100, 109, 110), [250, 400], [30, 21], True)):
+            with self.subTest(k=k, limits=limits, times=times):
+                def query(command, **kwargs):
+                    size = int(command[command.index('-k') + 1])
+                    return subprocess.CompletedProcess(command, 0, json.dumps(rows[:size]).encode())
+
+                with mock.patch.object(b.time, 'monotonic', side_effect=times), \
+                        mock.patch.object(b.subprocess, 'run', side_effect=query) as run:
+                    result = index(['search', '질문', '-k', str(k)])
+                expected = '/tmp/decision.md:2-5  [결정]  검색 결과 [via=bm25]' if visible else '(결과 없음)'
+                self.assertEqual(result.splitlines(), [
+                    '(읽기 전용 문서·기록 색인 검색; via=bm25이면 임베딩 미사용)', expected])
+                self.assertEqual([int(call.args[0][call.args[0].index('-k') + 1]) for call in run.call_args_list], limits)
+                self.assertEqual([call.kwargs['timeout'] for call in run.call_args_list], timeouts)
+
     def fixture_index(self, tmp):
         import brain_search as b
         root = tmp / 'brain-root'

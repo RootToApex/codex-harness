@@ -79,24 +79,37 @@ class SearchIndex:
         started = time.monotonic()
         try:
             try:
-                return self.search(args, args.mode, SEARCH_TIMEOUT)
+                return self.search(args, args.mode, SEARCH_TIMEOUT, started)
             except SearchAttemptFailure:
-                remaining = started + SEARCH_TOTAL_TIMEOUT - time.monotonic()
+                now = time.monotonic()
+                remaining = started + SEARCH_TOTAL_TIMEOUT - now
                 if args.mode == 'bm25' or remaining <= 0:
                     raise
                 notice = '(뜻 검색 실패로 낱말 검색을 대신 시도함)\n'
                 try:
                     timeout = min(SEARCH_TOTAL_TIMEOUT - SEARCH_TIMEOUT, remaining)
-                    return notice + self.search(args, 'bm25', timeout)
+                    return notice + self.search(args, 'bm25', timeout, now)
                 except SearchFailure as error:
                     raise SearchFailure(notice + str(error)) from None
         finally:
             self.timings = {'search': time.monotonic() - started}
 
-    def search(self, args, mode, timeout):
+    def search(self, args, mode, timeout, started):
+        count = args.k * OVERFETCH
+        rows, visible, rendered = self.query(args, mode, count, timeout)
+        if rows == count and visible < args.k:
+            remaining = started + timeout - time.monotonic()
+            if remaining > 0:
+                try:
+                    _, _, rendered = self.query(args, mode, min(args.k * 40, 400), remaining)
+                except SearchFailure:
+                    pass  # Keep the result of the first successful query.
+        return rendered
+
+    def query(self, args, mode, count, timeout):
         command = [BRAIN_PYTHON, '-E', '-S', '-B', '-X', 'utf8', '-m', 'brain',
                    'search', '--json', '--no-related', '--source', 'docs',
-                   '--mode', mode, '-k', str(args.k * OVERFETCH)]
+                   '--mode', mode, '-k', str(count)]
         if args.axis is not None:
             command.append('--axis=' + args.axis)
         command.extend(('--', args.query))
@@ -124,12 +137,13 @@ class SearchIndex:
                     output.append(format_result(row))
                     if len(output) == args.k:
                         break
+            visible = len(output)
             if not output:
                 output.append('(결과 없음)')
             output.insert(0, '(읽기 전용 문서·기록 색인 검색; via=bm25이면 임베딩 미사용)')
             rendered = '\n'.join(output) + '\n'
             rendered.encode('utf-8')
-            return rendered
+            return len(rows), visible, rendered
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             raise SearchAttemptFailure('brain 검색 결과 JSON 형식 오류') from None
 

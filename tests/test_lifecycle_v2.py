@@ -541,6 +541,24 @@ class WaitPublicationTests(unittest.TestCase):
         self.launchctl.assert_called_once_with('list', 'harness.job.run', timeout=0.25)
         self.assertEqual(self.sleep.call_count, 2)
 
+    def test_wait_allows_five_seconds_for_publication_within_caller_timeout(self):
+        for timeout, elapsed, expected in (
+                (8, 5, ({'state': 'review_ready'}, 0)),
+                (2.05, 2.05, ({'state': 'queued', 'reason': '아직 실행 중: 대기 시간 초과'}, 3))):
+            with self.subTest(timeout=timeout):
+                now = 0
+
+                def sleep(seconds):
+                    nonlocal now
+                    now = round(now + seconds, 6)
+
+                self.sleep.side_effect = sleep
+                self.store.get.side_effect = lambda job_id: (
+                    self.queued if now < 5 else dict(self.queued, state='review_ready', supervisor=self.identity))
+                with mock.patch.object(h.time, 'monotonic', side_effect=lambda: now):
+                    self.assertEqual(h._wait_job(self.store, 'job', timeout=timeout), expected)
+                self.assertEqual(now, elapsed)
+
     def test_wait_reports_supervisor_loss_when_dispatch_settled_and_no_pid(self):
         self.store.get.return_value = self.queued
         self.launchctl.return_value = subprocess.CompletedProcess([], 113, '', '')
@@ -556,10 +574,10 @@ class WaitPublicationTests(unittest.TestCase):
 
     def test_wait_bounds_publication_when_supervisor_never_records_identity(self):
         self.store.get.return_value = self.queued
-        with mock.patch.object(h.time, 'monotonic', side_effect=[0, 0, 4]):
+        with mock.patch.object(h.time, 'monotonic', side_effect=[0, 0, 119.9, 120]):
             result, code = h._wait_job(self.store, 'job')
         self.assertEqual((code, result['reason']), (3, '감독 등록 대기 시간 초과'))
-        self.sleep.assert_called_once()
+        self.assertEqual(self.sleep.call_count, 2)
 
 
 if __name__ == '__main__':

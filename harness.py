@@ -2166,15 +2166,16 @@ def execute(store, job):
         if cancellation(store.get(job['job_id']), worker=True)[0]:
             reason = 'cancelled'
         latest = store.get(job['job_id'])
+        partial_reasons = {'partial', 'blockers', 'idle_timeout', 'total_timeout', 'usage_limit', 'transient_error'}
         state = ('cancelled' if reason == 'cancelled' else
                  'review_ready' if reason == 'completed' else
                  'awaiting_input' if reason == 'blocking_questions' else
-                 'awaiting_continue' if reason in {'partial', 'blockers', 'report_contract',
-                     'idle_timeout', 'total_timeout', 'usage_limit', 'transient_error'} else 'failed')
+                 'awaiting_continue' if reason in (partial_reasons | {'report_contract'}) else 'failed')
         if state in RESUMABLE and not resumable(latest):
             state = 'failed'
         verification = []
-        if state == 'review_ready' or (state == 'awaiting_continue' and reason == 'partial'):
+        if state == 'review_ready' or (state == 'awaiting_continue' and reason in partial_reasons
+                                       and latest.get('actual_changes')):
             verification = run_harness_checks(store, latest, run, args)
         failed = {v['id'] for v in verification if v['actor'] == 'harness' and not v.get('passed')}
         if state == 'review_ready' and any(c['required'] and c['id'] in failed for c in job['instruction']['checks']):
@@ -2685,17 +2686,22 @@ def _wait_job(store, job_id, timeout=None):
             result['reason'] = '감독 프로세스 소실 또는 기록 불일치'
             return result, 1
         now = time.monotonic()
-        if timeout is not None and now - begin >= timeout:
-            result['reason'] = '아직 실행 중: 대기 시간 초과'
-            return result, 3
+        delay = 0.1
+        if timeout is not None:
+            remaining = timeout - (now - begin)
+            if remaining <= 0:
+                result['reason'] = '아직 실행 중: 대기 시간 초과'
+                return result, 3
+            delay = min(delay, remaining)
         if publishing:
             if publication_run != job['latest_run_id']:
                 publication_run = job['latest_run_id']
-                publication_deadline = now + 4
+                publication_deadline = now + 120
             elif now >= publication_deadline:
                 result['reason'] = '감독 등록 대기 시간 초과'
                 return result, 3
-        time.sleep(0.1)
+            delay = min(delay, publication_deadline - now)
+        time.sleep(delay)
 
 
 def next_job_commands(state):

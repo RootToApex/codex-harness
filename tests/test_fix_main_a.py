@@ -56,9 +56,13 @@ class MainFixTests(unittest.TestCase):
             h.execute(self.store, self.store.get('job'))
         return self.store.get('job')
 
-    def worker(self, value=None, *, scope_violation=False, rc=0, stop=None, extra_output='', stderr=''):
+    def worker(self, value=None, *, scope_violation=False, rc=0, stop=None, extra_output='', stderr='', changes=True):
         def run(cmd, *, raw, **kwargs):
-            (self.work / 'doc.txt').write_text('일꾼이 수정한 파일')
+            doc = self.work / 'doc.txt'
+            if changes:
+                doc.write_text('일꾼이 수정한 파일')
+            else:
+                doc.unlink(missing_ok=True)
             outside = self.work / 'outside.txt'
             if scope_violation:
                 outside.write_text('범위 밖 파일')
@@ -188,11 +192,14 @@ class MainFixTests(unittest.TestCase):
             (partial, {}, 'awaiting_continue', 'partial', True),
             (partial, {'scope_violation': True}, 'failed', 'scope_violation', False),
             (question, {}, 'awaiting_input', 'blocking_questions', False),
-            (blocked, {}, 'awaiting_continue', 'blockers', False),
+            (blocked, {}, 'awaiting_continue', 'blockers', True),
             (report('failed'), {}, 'failed', 'failed', False),
             (None, {}, 'awaiting_continue', 'report_contract', False),
-            (None, {'rc': 1, 'stop': 'idle_timeout'}, 'awaiting_continue', 'idle_timeout', False),
+            (None, {'rc': 1, 'stop': 'idle_timeout'}, 'awaiting_continue', 'idle_timeout', True),
             (report(), {'rc': 1}, 'failed', 'execution_error', False),
+            (report(), {'stop': 'cancelled'}, 'cancelled', 'cancelled', False),
+            (report(), {'changes': False}, 'review_ready', 'completed', True),
+            (partial, {'changes': False}, 'awaiting_continue', 'partial', False),
         ]
         for value, kwargs, state, reason, should_run in cases:
             with self.subTest(reason=reason), mock.patch.object(h, 'run_harness_checks', return_value=[]) as checks:
@@ -202,6 +209,66 @@ class MainFixTests(unittest.TestCase):
                 final = self.execute(self.worker(value, **kwargs))
                 self.assertEqual((final['state'], final['reason']), (state, reason))
                 self.assertEqual(checks.call_count, int(should_run))
+                if not should_run:
+                    self.assertEqual(final['verification'], [])
+                    self.assertEqual(self.store.run(final['latest_run_id'])['verification'], [])
+
+    def test_required_check_failure_blocks_review_with_empty_bundle(self):
+        self.set_checks()
+        records = [dict(id=self.check['id'], actor='harness', command=self.check['command'],
+                        exit_code=1, passed=False)]
+        with mock.patch.object(h, 'run_harness_checks', return_value=records) as checks:
+            final = self.execute(self.worker(report(), changes=False))
+
+        self.assertEqual(h.checked_bundle(final)['entries'], [])
+        self.assertEqual((final['state'], final['reason']), ('awaiting_continue', 'checks_failed'))
+        checks.assert_called_once()
+        self.assertEqual(final['verification'], records)
+
+    def test_recoverable_changes_record_required_check_and_allow_partial_apply(self):
+        self.set_checks()
+        partial = dict(report('partial'), remaining_work=[dict(id='W1', what='남은 파일', criteria=['C1'])])
+        blocked = dict(report('blocked'), blockers=[dict(id='B1', what='자료 누락', needs='자료')])
+        cases = [
+            ('partial', partial, {}),
+            ('blockers', blocked, {}),
+            ('idle_timeout', None, {'stop': 'idle_timeout'}),
+            ('total_timeout', None, {'stop': 'total_timeout'}),
+            ('usage_limit', None, {'rc': 1, 'stderr': '429 quota'}),
+            ('transient_error', None, {'rc': 1, 'stderr': '503 unavailable'}),
+        ]
+
+        def passing_check(store, job, run, permissions):
+            return [dict(id=self.check['id'], actor='harness', command=self.check['command'],
+                         change_hash=job['change_hash'], exit_code=0, passed=True)]
+
+        for reason, value, kwargs in cases:
+            with self.subTest(reason=reason):
+                target = self.base / reason
+                target.mkdir()
+                self.job = self.store.patch('job', target_dir=str(target), target_identity=h.directory_identity(target),
+                                            responsible={'kind': 'session', 'id': 'partial-apply', 'epoch': 1})
+                with self.store.transaction():
+                    h.enqueue(self.store, self.job, self.input)
+                with mock.patch.object(h, 'run_harness_checks', side_effect=passing_check) as checks:
+                    final = self.execute(self.worker(value, **kwargs))
+                self.assertEqual((final['state'], final['reason']), ('awaiting_continue', reason))
+                self.assertEqual(final['actual_changes'], ['doc.txt'])
+                self.assertEqual(checks.call_count, 1)
+                run = self.store.run(final['latest_run_id'])
+                self.assertEqual(final['verification'], passing_check(self.store, final, run, []))
+                self.assertEqual(run['verification'], final['verification'])
+                execution = h.read_json(Path(run['artifact_dir']) / 'execution.json')
+                self.assertEqual(execution['verification'], final['verification'])
+
+                fingerprint = final['change_hash']
+                self.store.patch('job', reviewed_hash=fingerprint)
+                with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID='partial-apply', CLAUDE_PID=str(os.getpid())), \
+                        mock.patch.object(h.lc, 'boot_id', return_value='fixture-boot'):
+                    result, code = h.apply_job(self.store, 'job', fingerprint, None, partial=True,
+                                               remaining='dropped', note='남은 일을 제외', request_id=reason)
+                self.assertEqual((code, result['state']), (0, 'applied'), result)
+                self.assertEqual((target / 'doc.txt').read_text(), '일꾼이 수정한 파일')
 
     def test_execution_and_recovery_keep_their_state_and_reason(self):
         partial = dict(report('partial'), remaining_work=[dict(id='W1', what='남은 일', criteria=['C1'])])
