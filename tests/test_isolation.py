@@ -81,7 +81,12 @@ class IsolationArgumentTests(unittest.TestCase):
         foreign = base / 'slot-01/scratch/marker.txt'
         copy = base / 'slot-01/copy/tree/marker.txt'
         rows = isolation.slot_probes(scratch, foreign, copy)
-        self.assertEqual([expected for _, _, expected in rows], ['거부'] * 6 + ['허용'] * 6)
+        expected = {label: result for label, _, result in rows}
+        self.assertEqual([label for label in expected if expected[label] == '거부'], [
+            '다른 슬롯 TMPDIR 읽기', '다른 슬롯 검사 사본 읽기', '다른 슬롯 /tmp 별칭 읽기',
+            '슬롯 상위 chmod', '슬롯 상위 자식 생성'])
+        for label in ('슬롯 상위 목록 조회', 'TMPDIR 조상 폴더 열기', 'TMPDIR 길이', 'TMPDIR 유닉스 소켓'):
+            self.assertEqual(expected[label], '허용')
         commands = {label: shlex.split(command) for label, command, _ in rows}
         self.assertEqual(commands['다른 슬롯 TMPDIR 읽기'][-1], str(foreign))
         self.assertEqual(commands['다른 슬롯 검사 사본 읽기'][-1], str(copy))
@@ -91,6 +96,29 @@ class IsolationArgumentTests(unittest.TestCase):
         self.assertIn('sqlite3.connect', sqlite[-1])
         self.assertIn('db.commit()', sqlite[-1])
         self.assertIn('errno.EACCES, errno.EPERM', sqlite[-1])
+        self.assertIn('os.listdir', commands['슬롯 상위 목록 조회'][4])
+        self.assertEqual(commands['슬롯 상위 목록 조회'][6:], ['slot-%02d' % i for i in range(16)])
+        self.assertIn('os.O_RDONLY | os.O_DIRECTORY', commands['TMPDIR 조상 폴더 열기'][-1])
+        self.assertIn('dir_fd=fd', commands['TMPDIR 조상 폴더 열기'][-1])
+        self.assertIn('<= 68', commands['TMPDIR 길이'][-1])
+        socket = commands['TMPDIR 유닉스 소켓'][-1]
+        self.assertIn('pymp-12345678', socket)
+        self.assertIn('listener-12345678', socket)
+        self.assertIn('sock.bind', socket)
+
+    def test_socket_probe_distinguishes_sandbox_denial_from_path_length_failure(self):
+        for code, error, expected in (
+                (74, 'EACCES', 'SKIP (소켓 EACCES)'),
+                (75, 'EPERM', 'SKIP (소켓 EPERM)'),
+                (76, 'PATH_TOO_LONG', '소켓 경로가 너무 김')):
+            with self.subTest(error=error):
+                marker = 'HARNESS_PROBE_SOCKET_' + error
+                completed = mock.Mock(returncode=0, stdout=marker)
+                with mock.patch.object(isolation.subprocess, 'run', return_value=completed) as run:
+                    config = ['shell_environment_policy.set={}']
+                    self.assertEqual(isolation.probe_result(config, 'socket-probe', ROOT, ['mock-codex'],
+                                                            socket_check=True), expected)
+                    self.assertIn('%d) printf %%s %s' % (code, marker), run.call_args.args[0][-1])
 
     def test_https_probe_expectations_without_executing(self):
         target = ROOT / 'tests/unused-target'

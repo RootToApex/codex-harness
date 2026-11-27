@@ -61,9 +61,8 @@ class FixedSlotTests(unittest.TestCase):
         check_tmp = h.allocate_run_tmp(self.store, job, run, 'check-0')
         check_work.mkdir()
         (check_work / 'allowed.txt').write_text('fixture')
-        self.assertEqual(set(h.snapshot(check_work)), {'allowed.txt'})
         self.assertEqual([p.parent for p in (tmp, check_work.parent, check_tmp)], [slot] * 3)
-        self.assertEqual(stat.S_IMODE(slot.parent.stat().st_mode), 0o300)
+        self.assertEqual(stat.S_IMODE(slot.parent.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(slot.stat().st_mode), 0o700)
         for mode, tree, outputs, scratch in (
                 ('research', work, self.base / 'outputs', tmp),
@@ -85,6 +84,127 @@ class FixedSlotTests(unittest.TestCase):
                 self.assertEqual({path: level for path, level in permissions.items()
                                   if Path(path) == slot.parent or slot.parent in Path(path).parents},
                                  expected)
+
+    def test_snapshot_reads_slotted_check_copy(self):
+        job = self.job('snapshot')
+        self.claim(job)
+        run = self.store.run(job['latest_run_id'])
+        check_work = h.allocate_run_tmp(self.store, job, run, 'check-copy') / 'tree'
+        check_work.mkdir()
+        (check_work / 'allowed.txt').write_text('fixture')
+        self.assertEqual(set(h.snapshot(check_work)), {'allowed.txt'})
+
+    def test_prepare_opens_new_parent_and_upgrades_old_parent(self):
+        parent = h.run_tmp_parent()
+        for old_mode in (None, 0o300):
+            with self.subTest(old_mode=old_mode):
+                if old_mode is not None:
+                    parent.chmod(old_mode)
+                h.prepare_run_tmp_slots(parent)
+                self.assertEqual(stat.S_IMODE(parent.lstat().st_mode), 0o700)
+                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    self.assertEqual(sorted(os.listdir(fd)), ['slot-%02d' % i for i in range(16)])
+                finally:
+                    os.close(fd)
+
+    def test_prepare_rejects_link_to_old_parent(self):
+        parent = h.run_tmp_parent()
+        target = self.base / 'other-parent'
+        target.mkdir(mode=0o300)
+        parent.symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(h.HarnessError, '임시 폴더 소유/형식/권한 불일치'):
+            h.prepare_run_tmp_slots(parent)
+        self.assertEqual(stat.S_IMODE(target.lstat().st_mode), 0o300)
+
+    def test_status_and_cleanup_accept_old_parent_but_reject_other_modes(self):
+        job = self.job('old-parent', state='failed')
+        slot = self.claim(job)
+        parent = slot.parent
+        run = self.store.run(job['latest_run_id'])
+        temporary = h.allocate_run_tmp(self.store, job, run, 'worker')
+        resources = {row['kind']: row for row in h.resource_status(self.store, job)}
+        deadline = time.monotonic() + 10
+        for mode in (0o755, 0o777):
+            with self.subTest(mode=mode):
+                parent.chmod(mode)
+                for check in (lambda: h.prepare_run_tmp_slots(parent),
+                              lambda: r.reconcile_resource(self.store, resources['temporary']['id'], deadline)):
+                    with self.assertRaisesRegex(h.HarnessError, '임시 폴더 소유/형식/권한 불일치'):
+                        check()
+                self.assertTrue(temporary.is_dir())
+                self.assertEqual(h.unavailable_tmp_slots(self.store), [dict(
+                    path=str(parent), reason='임시 폴더 소유/형식/권한 불일치: ' + str(parent))])
+
+        parent.chmod(0o300)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(h.main(['status']), 0)
+        self.assertEqual(json.loads(stdout.getvalue())['unavailable_tmp_slots'], [])
+        for kind in ('temporary', 'tmp_slot'):
+            rid = resources[kind]['id']
+            r.reconcile_resource(self.store, rid, deadline)
+            self.assertEqual(r.resource(self.store, rid)['state'], 'released')
+        self.assertFalse(temporary.exists())
+        self.assertEqual(list(slot.iterdir()), [])
+        self.assertEqual(stat.S_IMODE(parent.lstat().st_mode), 0o300)
+
+    def test_default_slot_temporary_path_lengths(self):
+        job = self.job('12345678' * 4)
+        run_id = job['latest_run_id']
+        parent = h.run_tmp_parent({'PATH': '/usr/bin'})
+        slot = h.run_tmp_slots(parent)[-1]
+        self.assertEqual(slot, Path('/private/tmp/codex-harness-runs/slot-15'))
+        self.store.patch_run(run_id, tmp_slot={'path': str(slot)})
+        run = self.store.run(run_id)
+        # Exercise allocation's actual path construction without touching the default pool.
+        with mock.patch.object(h, 'checked_run_slot', return_value=slot), \
+             mock.patch.object(h, 'verify_slot_lease'), \
+             mock.patch.object(Path, 'mkdir', autospec=True) as mkdir, \
+             mock.patch.object(h, 'tmp_identity', side_effect=lambda path: {'path': str(path)}):
+            paths = {kind: h.allocate_run_tmp(self.store, job, run, kind)
+                     for kind in ('worker', 'check-0', 'check-copy')}
+        self.assertEqual(mkdir.call_args_list, [mock.call(path, mode=0o700) for path in paths.values()])
+        for kind, path in paths.items():
+            with self.subTest(kind=kind):
+                self.assertLessEqual(len(str(path)), 68)
+                self.assertRegex(path.name, r'^t-[0-9a-f]{16}$')
+        self.assertLessEqual(len(str(paths['check-copy'] / 'tree')), 73)
+
+    def test_reconcile_old_long_slot_paths(self):
+        job = self.job('0123456789abcdef', state='failed')
+        slot = self.claim(job)
+        run_id = job['latest_run_id']
+        deadline = time.monotonic() + 10
+        for purpose, suffix in (('worker', 'a'), ('check-0', 'b'), ('check-copy', 'c')):
+            parent = slot / ('codex-harness-01234567-' + suffix * 32)
+            rid = h.plan_resource(self.store, job, run_id, 'temporary', {'path': str(parent)},
+                                  details={'purpose': purpose})
+            parent.mkdir(mode=0o700)
+            h.activate_resource(self.store, rid, h.tmp_identity(parent))
+            if purpose == 'check-copy':
+                tree = parent / 'tree'
+                tree.mkdir()
+                child_id = h.plan_resource(self.store, job, run_id, 'check_copy', {'path': str(tree)},
+                                           details={'parent': str(parent)})
+                h.activate_resource(self.store, child_id, h.folder_identity(tree))
+            r.reconcile_resource(self.store, rid, deadline)
+            self.assertEqual(r.resource(self.store, rid)['state'], 'released')
+            self.assertFalse(parent.exists())
+        self.assertEqual(r.resource(self.store, child_id)['state'], 'released')
+        self.assertEqual([path.name for path in slot.iterdir()], [h.RUN_SLOT_LEASE])
+
+    def test_slotted_resume_policy_fingerprint_matches_baseline(self):
+        job = dict(job_id='ab' * 16, target_dir='/fixture/target',
+                   instruction={'reasoning_effort': 'low'},
+                   supervisor_environment={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+        with mock.patch.object(h, 'worker_home', return_value=Path('/fixture/worker')), \
+             mock.patch.object(Path, 'home', return_value=Path('/fixture/home')), \
+             mock.patch.object(Path, 'is_file', return_value=False), \
+             mock.patch.object(h, 'configured_command', return_value=['/fixture/codex']):
+            store = mock.Mock(root=Path('/fixture/state'))
+            self.assertEqual(h.policy_fingerprint(store, job),
+                             '00d2d8d202283149dcbd623dc1b78c9dfc11b94cd3e78104ca9a8a1640d08e9a')
 
     def test_concurrent_dispatchers_get_different_slots(self):
         jobs = [self.job('one'), self.job('two')]
@@ -194,12 +314,20 @@ class FixedSlotTests(unittest.TestCase):
         self.assertTrue((first / 'unknown').is_file())
 
     def test_slotless_status_cleanup_and_resume_with_original_fingerprint(self):
+        self.assert_slotless_resume(with_file=True)
+
+    def test_slotless_empty_tree_cleanup_and_resume_with_original_fingerprint(self):
+        self.assert_slotless_resume(with_file=False)
+
+    def assert_slotless_resume(self, *, with_file):
         job = self.job('a' * 32, state='awaiting_continue')
         work = self.base / 'work'
         work.mkdir()
-        (work / 'doc.txt').write_text('fixture')
+        if with_file:
+            (work / 'doc.txt').write_text('fixture')
         instruction = dict(mode='edit', reasoning_effort='low', model='fixture', model_reason='회귀 시험',
-                           read_scope=['doc.txt'], write_scope=['doc.txt'])
+                           read_scope=['doc.txt'] if with_file else ['.'],
+                           write_scope=['doc.txt'] if with_file else [])
         prompt = self.base / 'instruction.json'
         h.save_json(prompt, instruction)
         job.update(instruction=instruction, instruction_path=str(prompt),
@@ -212,6 +340,7 @@ class FixedSlotTests(unittest.TestCase):
         old_run = self.store.run(job['latest_run_id'])
         temporary = h.allocate_run_tmp(self.store, job, old_run, 'worker')
         self.assertEqual(temporary.parent, self.base)
+        self.assertRegex(temporary.name, r'^codex-harness-aaaaaaaa-[0-9a-f]{32}$')
         resource = next(row for row in h.resource_status(self.store, job) if row['kind'] == 'temporary')
         r.reconcile_resource(self.store, resource['id'], time.monotonic() + 10)
         self.assertFalse(temporary.exists())
@@ -238,6 +367,7 @@ class FixedSlotTests(unittest.TestCase):
         self.assertEqual(h.summary(self.store, current)['tmp_slot'], second.name)
 
     def test_changed_files_use_python39_grammar(self):
-        for name in ('harness.py', 'reconcile.py', 'tests/isolation/run_isolation.py', 'tests/test_fix_slots.py'):
+        for name in ('harness.py', 'reconcile.py', 'tests/isolation/run_isolation.py',
+                     'tests/test_fix_slots.py', 'tests/test_isolation.py'):
             with self.subTest(name=name):
                 ast.parse((ROOT / name).read_text(), filename=name, feature_version=(3, 9))

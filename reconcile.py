@@ -628,7 +628,9 @@ def resource_folder_stat(store, res, path):
                 h.verify_slot_lease(slot, res['owner_run'])
                 temporary = path.parent if res['kind'] == 'check_copy' else path
                 prefix = 'codex-harness-' + res['job_id'][:8] + '-'
-                if temporary.parent != slot or not re.fullmatch(re.escape(prefix) + '[0-9a-f]{32}', temporary.name):
+                if temporary.parent != slot or not (
+                        h.SHORT_RUN_TMP_NAME.fullmatch(temporary.name) or
+                        re.fullmatch(re.escape(prefix) + '[0-9a-f]{32}', temporary.name)):
                     raise OSError('임시 자원 경로 불일치')
                 if res['kind'] == 'check_copy':
                     if path.name != 'tree' or res['details'].get('parent') != str(temporary):

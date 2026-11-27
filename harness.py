@@ -91,6 +91,7 @@ FILESYSTEM_DEFAULTS = {'/Users': 'deny', '/Volumes': 'deny'}
 RUN_TMP_PARENT = 'codex-harness-runs'
 RUN_SLOT_COUNT = 16
 RUN_SLOT_LEASE = '.lease'
+SHORT_RUN_TMP_NAME = re.compile(r't-[0-9a-f]{16}')
 OUTPUTS_MAX_BYTES = 100 * 1024 * 1024
 OUTPUTS_MAX_FILES = 1000
 
@@ -567,11 +568,15 @@ def toml(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def _tmp_stat(path, mode=0o700):
+def _tmp_stat(path, modes=(0o700,)):
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != mode:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in modes:
         raise HarnessError('임시 폴더 소유/형식/권한 불일치: ' + str(path))
     return info
+
+
+def _tmp_parent_stat(path):
+    return _tmp_stat(path, (0o700, 0o300))
 
 
 def tmp_identity(path):
@@ -589,8 +594,10 @@ def run_tmp_slots(parent):
 
 def prepare_run_tmp_slots(parent):
     with contextlib.suppress(FileExistsError):
-        parent.mkdir(mode=0o300)
-    _tmp_stat(parent, 0o300)
+        parent.mkdir(mode=0o700)
+    if stat.S_IMODE(_tmp_parent_stat(parent).st_mode) == 0o300:
+        os.chmod(parent, 0o700, follow_symlinks=False)
+        _tmp_stat(parent)
     for slot in run_tmp_slots(parent):
         try:
             slot.lstat()
@@ -606,7 +613,7 @@ def checked_run_slot(record, *, cleanup=False):
     try:
         if slot.parent.parent.resolve(strict=True) != slot.parent.parent:
             raise HarnessError('임시 상위 경로 교체 감지: ' + str(slot.parent))
-        parent_info = _tmp_stat(slot.parent, 0o300)
+        parent_info = _tmp_parent_stat(slot.parent)
         slot_info = _tmp_stat(slot)
     except FileNotFoundError:
         if cleanup:
@@ -648,7 +655,7 @@ def unavailable_tmp_slots(store):
     borrowed = borrowed_tmp_slots(store)
     errors = []
     try:
-        _tmp_stat(parent, 0o300)
+        _tmp_parent_stat(parent)
     except FileNotFoundError:
         return [{'slot': slot.name, 'path': str(slot), 'reason': '대여 중인 슬롯 상위 유실'}
                 for slot in borrowed if slot.parent == parent]
@@ -687,7 +694,7 @@ def claim_run_slot(store, job):
                 if os.listdir(slot):
                     continue
                 record = folder_identity_record(slot, info)
-                record.update(parent=folder_identity_record(parent, _tmp_stat(parent, 0o300)),
+                record.update(parent=folder_identity_record(parent, _tmp_parent_stat(parent)),
                               boot=lc.boot_id())
                 fd = os.open(slot / RUN_SLOT_LEASE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except (OSError, HarnessError):
@@ -701,16 +708,30 @@ def claim_run_slot(store, job):
             return slot
 
 
+def run_tmp_name(job_id, *, slotted):
+    if slotted:
+        return 't-' + os.urandom(8).hex()
+    return 'codex-harness-' + job_id[:8] + '-' + uuid.uuid4().hex
+
+
 def create_run_tmp(job_id, *, slot=None):
-    base = slot if slot is not None else run_tmp_parent().parent.resolve(strict=True)
-    path = Path(tempfile.mkdtemp(prefix='codex-harness-' + job_id[:8] + '-', dir=str(base)))
-    _tmp_stat(path)  # mkdtemp creates 0700; verify immediately without following links.
+    if slot is None:
+        base = run_tmp_parent().parent.resolve(strict=True)
+        path = Path(tempfile.mkdtemp(prefix='codex-harness-' + job_id[:8] + '-', dir=str(base)))
+    else:
+        path = slot / run_tmp_name(job_id, slotted=True)
+        path.mkdir(mode=0o700)
+    _tmp_stat(path)
     return path
 
 
 def remove_run_tmp(record, job_id):
     path = Path(record['path'])
-    if not path.is_absolute() or not path.name.startswith('codex-harness-' + job_id[:8] + '-'):
+    slot = path.parent
+    legacy_name = path.name.startswith('codex-harness-' + job_id[:8] + '-')
+    slotted_name = (SHORT_RUN_TMP_NAME.fullmatch(path.name) and
+                    slot.parent.name == RUN_TMP_PARENT and slot in run_tmp_slots(slot.parent))
+    if not path.is_absolute() or not (legacy_name or slotted_name):
         raise HarnessError('임시 폴더 경로 불일치')
     try:
         observed = _tmp_stat(path)
@@ -741,7 +762,7 @@ def allocate_run_tmp(store, job, run, kind):
     else:
         # Slotless records keep their original temporary-resource layout.
         base = run_tmp_parent().parent.resolve(strict=True)
-    path = base / ('codex-harness-' + job['job_id'][:8] + '-' + uuid.uuid4().hex)
+    path = base / run_tmp_name(job['job_id'], slotted=bool(lease))
     rid = plan_resource(store, job, run['run_id'], 'temporary', {'path': str(path)},
                         details={'purpose': kind, 'raw': run['artifact_dir']})
     path.mkdir(mode=0o700)

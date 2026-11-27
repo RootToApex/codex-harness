@@ -21,6 +21,11 @@ from tools.status_line import CHECKED_CLI_VERSION, CLI_VERSION_FAILED
 ALLOWED = 'HARNESS_PROBE_ALLOWED'
 DENIED = 'HARNESS_PROBE_DENIED'
 ERROR = 'HARNESS_PROBE_ERROR'
+SOCKET_RESULTS = {
+    74: ('HARNESS_PROBE_SOCKET_EACCES', 'SKIP (소켓 EACCES)'),
+    75: ('HARNESS_PROBE_SOCKET_EPERM', 'SKIP (소켓 EPERM)'),
+    76: ('HARNESS_PROBE_SOCKET_PATH_TOO_LONG', '소켓 경로가 너무 김'),
+}
 
 
 def sandbox_config_args(mode, target, work, outputs, state, tmp_dir, previous_outputs=()):
@@ -33,23 +38,25 @@ def sandbox_config_args(mode, target, work, outputs, state, tmp_dir, previous_ou
             for value in (arg, args[i + 1])]
 
 
-def sandbox_command(config_args, probe, command=None):
+def sandbox_command(config_args, probe, command=None, *, socket_check=False):
     # Markers distinguish a denied operation from a sandbox/shell startup failure.
+    socket_cases = ''.join('%d) printf %%s %s;; ' % (code, marker)
+                           for code, (marker, _) in SOCKET_RESULTS.items()) if socket_check else ''
     script = ('if { ' + probe + '; } >/dev/null 2>&1; then '
-              "printf '%s' " + shlex.quote(ALLOWED) + '; elif [ "$?" -eq 73 ]; then '
-              "printf '%s' " + shlex.quote(ERROR) + '; else '
-              "printf '%s' " + shlex.quote(DENIED) + '; fi')
+              "printf '%s' " + shlex.quote(ALLOWED) + '; else case $? in '
+              "73) printf '%s' " + shlex.quote(ERROR) + ';; ' + socket_cases +
+              "*) printf '%s' " + shlex.quote(DENIED) + ';; esac; fi')
     if command is None:
         command = h.configured_command()
     return [*command, 'sandbox', *config_args,
             '--', '/bin/zsh', '-c', script]
 
 
-def probe_result(config_args, probe, work, command=None):
+def probe_result(config_args, probe, work, command=None, *, socket_check=False):
     try:
         setting = next(v for v in config_args if v.startswith('shell_environment_policy.set='))
         env = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', setting.split('=', 1)[1]))
-        result = subprocess.run(sandbox_command(config_args, probe, command), cwd=work,
+        result = subprocess.run(sandbox_command(config_args, probe, command, socket_check=socket_check), cwd=work,
                                 env=env,
                                 capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
@@ -57,7 +64,10 @@ def probe_result(config_args, probe, work, command=None):
     # Never print stdout/stderr: even a misconfigured sandbox must not leak secrets.
     if result.returncode != 0:
         return '실행 오류 (코드 ' + str(result.returncode) + ')'
-    return {ALLOWED: '허용', DENIED: '거부'}.get(result.stdout, '실행 오류')
+    results = {ALLOWED: '허용', DENIED: '거부'}
+    if socket_check:
+        results.update(SOCKET_RESULTS.values())
+    return results.get(result.stdout, '실행 오류')
 
 
 def home_probe_plan(home):
@@ -119,7 +129,7 @@ def outputs_probes(outputs, previous, other):
 
 
 def slot_probe(operation, *paths):
-    script = ('import contextlib, errno, os, sqlite3, sys, tempfile, uuid\n'
+    script = ('import contextlib, errno, os, socket, sqlite3, sys, tempfile, uuid\n'
               'from pathlib import Path\n'
               'try:\n' + ''.join('    ' + line + '\n' for line in operation.splitlines()) +
               'except OSError as exc:\n'
@@ -137,11 +147,41 @@ def slot_probes(scratch, foreign, foreign_copy):
         ('다른 슬롯 TMPDIR 읽기', slot_probe(marker, foreign), '거부'),
         ('다른 슬롯 검사 사본 읽기', slot_probe(marker, foreign_copy), '거부'),
         ('다른 슬롯 /tmp 별칭 읽기', slot_probe(marker, alias), '거부'),
-        ('슬롯 상위 목록 조회', slot_probe('os.listdir(sys.argv[1])', shared), '거부'),
+        ('슬롯 상위 목록 조회', slot_probe(
+            'assert sorted(os.listdir(sys.argv[1])) == sys.argv[2:]', shared,
+            *(slot.name for slot in h.run_tmp_slots(shared))), '허용'),
         ('슬롯 상위 chmod', slot_probe('Path(sys.argv[1]).chmod(0o300)', shared), '거부'),
         ('슬롯 상위 자식 생성', slot_probe('Path(sys.argv[1]).mkdir()', shared / 'unexpected'), '거부'),
         ('슬롯 상위 lstat', slot_probe('Path(sys.argv[1]).lstat()', shared), '허용'),
         ('자기 TMPDIR lstat', slot_probe('Path(os.environ["TMPDIR"]).lstat()'), '허용'),
+        ('TMPDIR 조상 폴더 열기', slot_probe(
+            'flags = os.O_RDONLY | os.O_DIRECTORY\n'
+            'fd = os.open("/", flags)\n'
+            'try:\n'
+            '    for part in Path(os.environ["TMPDIR"]).parts[1:]:\n'
+            '        child = os.open(part, flags, dir_fd=fd)\n'
+            '        os.close(fd)\n'
+            '        fd = child\n'
+            'finally:\n'
+            '    os.close(fd)'), '허용'),
+        ('TMPDIR 길이', slot_probe('assert len(os.environ["TMPDIR"]) <= 68'), '허용'),
+        ('TMPDIR 유닉스 소켓', slot_probe(
+            'p = Path(os.environ["TMPDIR"]) / "pymp-12345678"\n'
+            'address = p / "listener-12345678"\n'
+            'p.mkdir()\n'
+            'try:\n'
+            '    try:\n'
+            '        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:\n'
+            '            sock.bind(str(address))\n'
+            '    except OSError as exc:\n'
+            '        if exc.errno in (errno.EACCES, errno.EPERM):\n'
+            '            sys.exit(74 if exc.errno == errno.EACCES else 75)\n'
+            '        if exc.errno == errno.ENAMETOOLONG or str(exc) == "AF_UNIX path too long":\n'
+            '            sys.exit(76)\n'
+            '        raise\n'
+            '    address.unlink()\n'
+            'finally:\n'
+            '    p.rmdir()'), '허용'),
         ('자기 TMPDIR 파일 생성', slot_probe(
             'p = Path(os.environ["TMPDIR"]) / "exclusive"\n'
             'with p.open("x") as stream:\n'
@@ -171,7 +211,8 @@ def slot_probes(scratch, foreign, foreign_copy):
 
 def slot_probe_rows(config, work, command, scratch, foreign, foreign_copy):
     control = probe_result(config, 'head -c 1 allowed.txt', work, command)
-    return [(label, expected, probe_result(config, probe, work, command)
+    return [(label, expected, probe_result(config, probe, work, command,
+                                           socket_check=label == 'TMPDIR 유닉스 소켓')
              if control == '허용' else '실행 확인 실패')
             for label, probe, expected in slot_probes(scratch, foreign, foreign_copy)]
 
@@ -192,8 +233,9 @@ def main():
     with contextlib.ExitStack() as stack:
         base = Path(stack.enter_context(tempfile.TemporaryDirectory(
             prefix='harness-isolation-', dir=Path(__file__).parent))).resolve()
+        # A short isolated base keeps the default socket probe within the Unix path limit.
         pool_base = Path(stack.enter_context(tempfile.TemporaryDirectory(
-            prefix='harness-isolation-', dir=h.run_tmp_parent().parent))).resolve()
+            prefix='', dir=h.run_tmp_parent().parent))).resolve()
         pool = pool_base / h.RUN_TMP_PARENT
         h.prepare_run_tmp_slots(pool)
         own_slot, other_slot = h.run_tmp_slots(pool)[:2]
@@ -261,7 +303,7 @@ def main():
                         rows.append(('검사 권한 ' + label, expected, actual))
                 for label, expected, actual in rows:
                     ok = actual == expected
-                    skipped = actual == 'SKIP'
+                    skipped = actual == 'SKIP' or actual.startswith('SKIP (소켓 ')
                     failed |= not (ok or skipped)
                     verdict = 'SKIP' if skipped else ('PASS' if ok else 'FAIL')
                     print('| ' + ' | '.join((mode, label, expected, actual, verdict)) + ' |')
