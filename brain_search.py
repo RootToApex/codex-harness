@@ -14,6 +14,7 @@ LIMIT = 65536
 WRITE_TIMEOUT = 1
 BRAIN_PYTHON = '/usr/bin/python3'
 SEARCH_TIMEOUT = 30
+SEARCH_TOTAL_TIMEOUT = 45
 OVERFETCH = 5
 
 
@@ -43,6 +44,10 @@ class SearchFailure(Exception):
     """A safe diagnostic to return to the worker."""
 
 
+class SearchAttemptFailure(SearchFailure):
+    """A timeout, nonzero exit or invalid result that allows a BM25 retry."""
+
+
 def format_result(row):
     path = row['path']
     record = path.startswith('rec:')
@@ -69,29 +74,43 @@ class SearchIndex:
 
     def __call__(self, argv):
         args = parse_search(argv)
-        # Accept the established modes on the worker side, but never enable query embedding.
+        started = time.monotonic()
+        try:
+            try:
+                return self.search(args, args.mode, SEARCH_TIMEOUT)
+            except SearchAttemptFailure:
+                remaining = started + SEARCH_TOTAL_TIMEOUT - time.monotonic()
+                if args.mode == 'bm25' or remaining <= 0:
+                    raise
+                notice = '(뜻 검색 실패로 낱말 검색을 대신 시도함)\n'
+                try:
+                    timeout = min(SEARCH_TOTAL_TIMEOUT - SEARCH_TIMEOUT, remaining)
+                    return notice + self.search(args, 'bm25', timeout)
+                except SearchFailure as error:
+                    raise SearchFailure(notice + str(error)) from None
+        finally:
+            self.timings = {'search': time.monotonic() - started}
+
+    def search(self, args, mode, timeout):
         command = [BRAIN_PYTHON, '-E', '-S', '-B', '-X', 'utf8', '-m', 'brain',
                    'search', '--json', '--no-related', '--source', 'docs',
-                   '--mode', 'bm25', '-k', str(args.k * OVERFETCH)]
+                   '--mode', mode, '-k', str(args.k * OVERFETCH)]
         if args.axis is not None:
             command.append('--axis=' + args.axis)
         command.extend(('--', args.query))
 
-        started = time.monotonic()
         try:
             result = subprocess.run(command, cwd=self.root, env={'PATH': '/usr/bin:/bin'},
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, timeout=SEARCH_TIMEOUT)
+                                    stderr=subprocess.DEVNULL, timeout=timeout)
         except FileNotFoundError:
             raise SearchFailure('brain 검색 명령 또는 작업 폴더를 찾을 수 없음') from None
         except subprocess.TimeoutExpired:
-            raise SearchFailure(f'brain 검색 시간 제한({SEARCH_TIMEOUT}초) 초과') from None
+            raise SearchAttemptFailure(f'brain 검색 시간 제한({timeout:g}초) 초과') from None
         except OSError:
             raise SearchFailure('brain 검색 명령을 시작할 수 없음') from None
-        finally:
-            self.timings = {'search': time.monotonic() - started}
         if result.returncode:
-            raise SearchFailure(f'brain 검색 명령 종료 코드 {result.returncode}')
+            raise SearchAttemptFailure(f'brain 검색 명령 종료 코드 {result.returncode}')
 
         output = []
         try:
@@ -110,7 +129,7 @@ class SearchIndex:
             rendered.encode('utf-8')
             return rendered
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            raise SearchFailure('brain 검색 결과 JSON 형식 오류') from None
+            raise SearchAttemptFailure('brain 검색 결과 JSON 형식 오류') from None
 
 
 class SearchRelay:

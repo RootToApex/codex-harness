@@ -25,12 +25,13 @@ with Path('calls.jsonl').open('a', encoding='utf-8') as calls:
     print(json.dumps(dict(args=args, cwd=os.getcwd(), env=dict(os.environ),
                           no_bytecode=sys.dont_write_bytecode)), file=calls)
 query = args[-1]
-if query == 'slow':
+mode = args[args.index('--mode') + 1]
+if query == 'slow' and mode != 'bm25':
     time.sleep(10)
-if query == 'exit':
+if query == 'always exit' or (query == 'exit' and mode != 'bm25'):
     print('private stderr', file=sys.stderr)
     sys.exit(7)
-if query == 'broken':
+if query == 'broken' and mode != 'bm25':
     print('private non-JSON stdout')
     sys.exit(0)
 if query == 'wrong shape':
@@ -128,7 +129,7 @@ class BrainRelayTests(unittest.TestCase):
                 self.assertNotIn(excluded, result.stdout)
             call = json.loads((index.root / 'calls.jsonl').read_text())
             self.assertEqual(call['args'], ['search', '--json', '--no-related', '--source', 'docs',
-                                            '--mode', 'bm25', '-k', '10', '--axis=기록', '--', '질문'])
+                                            '--mode', 'hybrid', '-k', '10', '--axis=기록', '--', '질문'])
             self.assertEqual(call['cwd'], str(index.root.resolve()))
             child = run.call_args_list[1]
             self.assertEqual(child.args[0][:8],
@@ -159,24 +160,60 @@ class BrainRelayTests(unittest.TestCase):
                     self.assertIn('검색 결과 --ce', result.stdout)
             invocations = [json.loads(line)['args'] for line in calls.read_text().splitlines()]
             self.assertEqual(len(invocations), 3)
-            for args in invocations:
+            for args, mode in zip(invocations, ('bm25', 'vec', 'hybrid')):
                 self.assertEqual(args, ['search', '--json', '--no-related', '--source', 'docs',
-                                        '--mode', 'bm25', '-k', '40', '--axis=--ce', '--', '--ce'])
+                                        '--mode', mode, '-k', '40', '--axis=--ce', '--', '--ce'])
+
+    def test_semantic_search_failures_retry_bm25_with_first_line_notice(self):
+        import brain_search as b
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/private/tmp')) as directory:
+            tmp = Path(directory)
+            index = self.fixture_index(tmp)
+            cases = (('slow', 'hybrid'), ('exit', 'vec'), ('broken', 'hybrid'))
+            with b.SearchRelay(tmp, index), mock.patch.object(b, 'SEARCH_TIMEOUT', 2):
+                for query, mode in cases:
+                    with self.subTest(query=query, mode=mode):
+                        result = self.worker_search(tmp, 'search', query, '--mode', mode)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stderr, '')
+                        self.assertIn('뜻 검색 실패로 낱말 검색을 대신 시도함', result.stdout.splitlines()[0])
+                        self.assertIn('검색 결과 ' + query, result.stdout)
+            calls = [json.loads(line)['args'] for line in (index.root / 'calls.jsonl').read_text().splitlines()]
+            self.assertEqual([(args[-1], args[args.index('--mode') + 1]) for args in calls],
+                             [(query, attempt) for query, mode in cases for attempt in (mode, 'bm25')])
+
+    def test_retry_passes_only_the_remaining_search_budget(self):
+        import brain_search as b
+        index = b.SearchIndex(ROOT, lambda path: True)
+        attempts = (subprocess.TimeoutExpired('brain', 30), subprocess.CompletedProcess([], 0, b'[]'))
+        with mock.patch.object(b.time, 'monotonic', side_effect=(100, 131, 132)), \
+                mock.patch.object(b.subprocess, 'run', side_effect=attempts) as run:
+            result = index(['search', '질문'])
+        self.assertIn('결과 없음', result)
+        self.assertEqual([call.kwargs['timeout'] for call in run.call_args_list], [30, 14])
 
     def test_subprocess_failures_return_safe_errors_and_next_request_works(self):
         import brain_search as b
         with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/private/tmp')) as directory:
             tmp = Path(directory)
             index = self.fixture_index(tmp)
-            with b.SearchRelay(tmp, index) as relay, mock.patch.object(b, 'SEARCH_TIMEOUT', 2):
-                for query, message in (('slow', '시간 제한'), ('exit', '종료 코드 7'),
-                                       ('broken', 'JSON'), ('wrong shape', 'JSON')):
-                    with self.subTest(query=query):
-                        failed = self.worker_search(tmp, 'search', query)
+            with b.SearchRelay(tmp, index) as relay:
+                for query, mode, message in (('always exit', 'bm25', '종료 코드 7'),
+                                             ('always exit', 'hybrid', '종료 코드 7'),
+                                             ('wrong shape', 'hybrid', 'JSON')):
+                    with self.subTest(query=query, mode=mode):
+                        calls = index.root / 'calls.jsonl'
+                        previous = len(calls.read_text().splitlines()) if calls.exists() else 0
+                        failed = self.worker_search(tmp, 'search', query, '--mode', mode)
                         self.assertEqual(failed.returncode, 1)
                         self.assertEqual(failed.stdout, '')
                         self.assertIn(message, failed.stderr)
                         self.assertNotIn('private', failed.stderr)
+                        attempts = [json.loads(line)['args'] for line in calls.read_text().splitlines()[previous:]]
+                        self.assertEqual([args[args.index('--mode') + 1] for args in attempts],
+                                         ['bm25'] if mode == 'bm25' else [mode, 'bm25'])
+                        self.assertEqual('뜻 검색 실패로 낱말 검색을 대신 시도함' in failed.stderr.splitlines()[0],
+                                         mode != 'bm25')
                         self.assertTrue(relay.thread.is_alive())
                         recovered = self.worker_search(tmp, 'search', '다음 요청')
                         self.assertEqual(recovered.returncode, 0, recovered.stderr)
