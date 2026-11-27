@@ -527,6 +527,9 @@ def reconcile_running(store, job_id, deadline):
     if not reap_run(store,job['latest_run_id'],deadline):
         return
     run=store.run(job['latest_run_id'])
+    app = h.app_transport.transport(job) == h.app_transport.NAME
+    if app:
+        h.app_transport.close_delivery(store, run['run_id'])
     for res in resource_status(store,job):
         if res['owner_run']==run['run_id'] and res['kind'] in ('temporary','check_copy') and res['identity'] and 'inode' in res['identity']:
             if run.get('tmp_slot'):
@@ -564,7 +567,8 @@ def reconcile_running(store, job_id, deadline):
         reason='supervisor_lost'
     else:
         stderr=(raw/'stderr.txt').read_text(errors='replace') if (raw/'stderr.txt').exists() else ''
-        reason=h.execution_reason(parsed,run.get('exit_code') if run.get('exit_code') is not None else 0,
+        exit_code = 0 if app and parsed['completed'] else run.get('exit_code')
+        reason=h.execution_reason(parsed,exit_code if exit_code is not None else 0,
                                   stop,errors,report,stderr)
     state=('cancelled' if reason=='cancelled' else
            'review_ready' if reason=='completed' else

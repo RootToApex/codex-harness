@@ -35,6 +35,10 @@
         "edit"
       ]
     },
+    "transport": {
+      "type": "string",
+      "enum": ["exec", "app-server"]
+    },
     "model": {
       "type": "string",
       "minLength": 1

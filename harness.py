@@ -38,6 +38,7 @@ import apply_v2
 import migration
 import brain_search
 import retention
+import app_transport
 from tools.status_line import (CLI_VERSION_FAILED, CLI_VERSION_NUMBER, OBSERVED_CLI_VERSION,
                                cli_version_warning)
 
@@ -101,9 +102,10 @@ class StaleRun(Exception):
 
 
 class HarnessError(Exception):
-    def __init__(self, reason, code=1, job_id=None):
+    def __init__(self, reason, code=1, job_id=None, *, next_action=None):
         super().__init__(reason)
         self.code, self.job_id = code, job_id
+        self.next_action = next_action
 
 
 def canonical(value):
@@ -437,7 +439,7 @@ def _configured_mcp_names(paths):
 
 
 def config_paths(target):
-    # CODEX_HOME는 일꾼 홈이고 --ignore-user-config이므로 개인·일꾼 config.toml은 로드되지 않는다.
+    # exec는 --ignore-user-config를 쓴다. 앱 서버의 일꾼 홈 설정은 별도 검증한다.
     ignored = {Path.home() / '.codex/config.toml', worker_home() / 'config.toml'}
     paths = [ancestor / '.codex/config.toml' for ancestor in [target, *target.parents]]
     return list(dict.fromkeys(path for path in paths if path not in ignored))
@@ -537,7 +539,7 @@ def start_cli_version(store, job, result, version=None):
     return result
 
 
-def policy_fingerprint(store, job, *, legacy=False):
+def policy_fingerprint(store, job, *, legacy=False, app_home=None):
     work = store.root / 'work' / job['job_id'] / 'tree'
     paths = config_paths(Path(job['target_dir'])) + config_paths(work)
     configs = {str(p): digest(p.read_bytes()) if p.is_file() else None for p in paths}
@@ -551,6 +553,11 @@ def policy_fingerprint(store, job, *, legacy=False):
               'filesystem_defaults': FILESYSTEM_DEFAULTS}
     if not legacy:
         policy['temporary_layout'] = [str(run_tmp_parent(job.get('supervisor_environment'))), RUN_SLOT_COUNT]
+    # The historical fingerprint already identifies the exec policy.
+    if app_transport.transport(job) == app_transport.NAME:
+        policy['transport'] = [app_transport.NAME, app_transport.PROTOCOL]
+        policy['app_home_config'] = (app_transport.home_config_fingerprints(job)
+                                     if app_home is None else app_home)
     return digest(canonical(policy))
 
 
@@ -774,7 +781,7 @@ def allocate_run_tmp(store, job, run, kind):
     return path
 
 
-def permission_args(ins, work, outputs, store_root, mcp_names, tmp_dir, *, previous_outputs=()):
+def permission_args(ins, work, outputs, store_root, mcp_names, tmp_dir, *, previous_outputs=(), app_server=False):
     """Single source for all new/resumed workers' mode, environment and tool policy."""
     # Read-only defaults prevent implicit cwd writes outside write_scope.
     # Keep the tree readable for directory listing/stat and unittest discovery.
@@ -823,7 +830,11 @@ def permission_args(ins, work, outputs, store_root, mcp_names, tmp_dir, *, previ
     })
     for name in mcp_names:
         settings['mcp_servers.' + json.dumps(name) + '.enabled'] = False
-    args = ['--ignore-user-config']
+    if app_server:
+        # The app server gets cwd from Popen and the thread RPC.
+        settings.pop('cwd')
+        settings['analytics.enabled'] = False
+    args = [] if app_server else ['--ignore-user-config']
     for key, value in settings.items():
         args += ['-c', key + '=' + toml(value)]
     for feature in DISABLED_FEATURES:
@@ -1026,6 +1037,9 @@ class Store:
             job.setdefault('responsible', {'kind': 'session', 'id': None, 'epoch': 1})
         row = self.db.execute('SELECT revision,data,responsible_epoch FROM jobs WHERE job_id=?',
                               (job['job_id'],)).fetchone()
+        app = app_transport.transport(job) == app_transport.NAME
+        if app and not row:
+            app_transport.create_ledger(self)
         revised = not row
         if row:
             original = json.loads(row[1])
@@ -1036,6 +1050,8 @@ class Store:
                 original.setdefault('responsible', {'kind': 'session', 'id': None})['epoch'] = row[2]
             fields = {'state', 'reason', 'responsible', 'reviewed_hash', 'bundle_path', 'change_hash', 'apply_result'}
             fields.update(key for key in original.keys() | job.keys() if key.startswith('legacy_'))
+            if app:
+                fields.add('steer_sequence')
             revised = any(original.get(field) != job.get(field) for field in fields)
         job['revision'] = (row[0] + (revised and job['job_id'] not in self._revised)) if row else 1
         if revised:
@@ -1378,6 +1394,8 @@ def preserve(store, job, run):
     fingerprint = digest(canonical(bundle))
     if digest(canonical(read_json(path))) != fingerprint:
         raise HarnessError('보존 검증 실패')
+    if app_transport.transport(job) == app_transport.NAME:
+        app_transport.delivery_evidence(store, run)
     write_manifest(raw, run)
     store.patch(job['job_id'], bundle_path=str(path), change_hash=fingerprint,
                 scope_check={'ok': not violations, 'violations': violations},
@@ -1522,6 +1540,16 @@ def guarded_result(proc):
     return proc.returncode, False
 
 
+def worker_stop(cancelled, started, last_out, timeout, idle_timeout, *, clock):
+    if cancelled():
+        return 'cancelled'
+    if clock() - started >= timeout:
+        return 'total_timeout'
+    if clock() - last_out[0] >= idle_timeout:
+        return 'idle_timeout'
+    return None
+
+
 def run_guarded(cmd, *, input, cwd, env, timeout, idle_timeout, raw, on_spawn, cancelled, launcher=None):
     """Run with concurrent stdin/stdout/stderr + durable raw streams."""
     proc = (launcher or subprocess.Popen)(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1560,14 +1588,8 @@ def run_guarded(cmd, *, input, cwd, env, timeout, idle_timeout, raw, on_spawn, c
         feeder.start()
         started = time.monotonic()
         while proc.poll() is None:
-            if cancelled():
-                stop = 'cancelled'
-                break
-            if time.monotonic() - started >= timeout:
-                stop = 'total_timeout'
-                break
-            if time.monotonic() - last_out[0] >= idle_timeout:
-                stop = 'idle_timeout'
+            stop = worker_stop(cancelled, started, last_out, timeout, idle_timeout, clock=time.monotonic)
+            if stop:
                 break
             time.sleep(0.05)
         if stop:
@@ -1927,6 +1949,12 @@ def finish(store, job_id, state, reason, run_id=None, *, cli_version=None):
              'cleanup': job.get('cleanup'), 'preservation': job.get('preservation')}
     if run.get('tmp_slot'):
         facts['tmp_slot'] = Path(run['tmp_slot']['path']).name
+    if app_transport.transport(job) == app_transport.NAME:
+        facts.update(transport=app_transport.NAME, steer_delivery=app_transport.job_status(store, run))
+        if (Path(run['artifact_dir']) / app_transport.STARTUP_EVIDENCE).is_file():
+            facts['startup_config'] = app_transport.STARTUP_EVIDENCE
+        if 'stderr_tail' in run:
+            facts['stderr_tail'] = run['stderr_tail']
     save_json(Path(run['artifact_dir']) / 'execution.json', facts)
     store.patch_run(run_id, cleanup=job.get('cleanup'))
     return True
@@ -2078,15 +2106,17 @@ def execute(store, job):
     raw = Path(run['artifact_dir'])
     outputs_created = False
     version = CLI_VERSION_FAILED
+    app = app_transport.transport(job) == app_transport.NAME
     try:
         check_worker_home()
-        policy = policy_fingerprint(store, job)
+        home_config = {'app_home': app_transport.home_config_fingerprints(job)} if app else {}
+        policy = policy_fingerprint(store, job, **home_config)
         if not accepted_policy(store, job, policy):
             raise HarnessError('실행 전 권한/설정 계약 변경', 4)
         if run['sequence'] == 1:
             prepare(store, job)
             # The first copy may introduce the declared project's config at its new path.
-            policy = policy_fingerprint(store, job)
+            policy = policy_fingerprint(store, job, **home_config)
         if run['sequence'] == 1 or job['policy_hash'] != policy:
             store.patch(job['job_id'], policy_hash=policy, temporary_layout=True)
         job = store.get(job['job_id'])
@@ -2097,12 +2127,12 @@ def execute(store, job):
         previous_outputs = previous_run_outputs(store, job, run)
         tmp = allocate_run_tmp(store, job, run, 'worker')
         args = permission_args(job['instruction'], work, outputs, store.root, job['mcp_names'], tmp,
-                               previous_outputs=previous_outputs)
+                               previous_outputs=previous_outputs, **({'app_server': True} if app else {}))
         config_hash = digest(canonical(args))
         store.patch_run(run['run_id'], config_hash=config_hash, started=time.time())
         save_json(raw / 'permissions.json', {'args': args, 'apply_result': job.get('apply_result'),
             'trial_settings': list(TRIAL_SETTINGS)})
-        cmd = command_for(job, run, report_path, args)
+        cmd = app_transport.command_for(job, run, args) if app else command_for(job, run, report_path, args)
         save_json(raw / 'command.json', cmd)
         repair_errors = run.get('report_repair_errors')
         if repair_errors is None and run['sequence'] > 1 and job.get('report_errors'):
@@ -2130,11 +2160,17 @@ def execute(store, job):
         with brain_search.SearchRelay(tmp, index):
             env = model_cli_env(tmp)
             version = record_run_cli_version(store, job, run['run_id'], env=env, cwd=work)
-            rc, stop = run_guarded(cmd, input=prompt, cwd=work, env=env,
+            runner = (lambda cmd, **kw: app_transport.run_session(
+                store, job, run, report_path, repair_errors, cmd,
+                expected_home=home_config['app_home'],
+                startup_cmd=app_transport.command_for(job, run, args, startup=True), **kw)) if app else run_guarded
+            rc, stop = runner(cmd, input=prompt, cwd=work, env=env,
                                    timeout=timeout_value(job['instruction']['mode'], 'TOTAL'),
                                    idle_timeout=timeout_value(job['instruction']['mode'], 'IDLE'), raw=raw,
                                    on_spawn=on_spawn, cancelled=lambda: cancellation(store.get(job['job_id']), worker=True)[0],
-                                   launcher=lambda cmd, **kw: guarded_popen(store,job,run,'worker',cmd,timeout_value(job['instruction']['mode'],'TOTAL'),**kw))
+                                   launcher=lambda cmd, guard_timeout=None, **kw: guarded_popen(
+                                       store, job, run, 'worker', cmd, guard_timeout if guard_timeout is not None
+                                       else timeout_value(job['instruction']['mode'], 'TOTAL'), **kw))
         stdout = (raw / 'stdout.jsonl').read_text(errors='replace')
         stderr = (raw / 'stderr.txt').read_text(errors='replace')
         parsed = _parse_result(stdout)
@@ -2143,9 +2179,13 @@ def execute(store, job):
             stop = 'thread_mismatch'
         usage = ({'values': parsed['usage'], 'source': str(raw / 'stdout.jsonl'),
                   'completeness': 'observed', 'semantics': 'unverified', 'aggregate': False}
-                 if parsed['usage'] is not None else _record_killed_usage(thread))
+                 if parsed['usage'] is not None else (run['usage'] if app else _record_killed_usage(thread)))
         store.patch_run(run['run_id'], thread_id=thread, exit_code=rc, stop_reason=stop, ended=time.time(),
                         events=parsed['events'], usage=usage, errors=parsed['errors'])
+        if app and stop == app_transport.START_FAILED:
+            diagnostic = (app_transport.stderr_tail(stderr)
+                          or read_json(raw / app_transport.STARTUP_EVIDENCE).get('stderr_tail', ''))
+            store.patch_run(run['run_id'], stderr_tail=diagnostic)
         store.patch(job['job_id'], thread_id=thread)
         run = store.patch_run(run['run_id'], outputs=collect_outputs(run))
         report = None
@@ -2159,7 +2199,7 @@ def execute(store, job):
             report_error = str(e)
             report_errors = [str(e)]
         report_errors.extend(run['outputs']['violations'])
-        reason = execution_reason(parsed, rc, stop, report_errors, report, stderr)
+        reason = execution_reason(parsed, 0 if app and parsed['completed'] else rc, stop, report_errors, report, stderr)
         violations = preserve(store, store.get(job['job_id']), run)
         if violations:
             reason = 'scope_violation'
@@ -2344,7 +2384,7 @@ def recover_run_record(store, job, run, reason):
     thread = parsed['thread_id'] or run.get('thread_id') or job.get('thread_id')
     usage = ({'values': parsed['usage'], 'source': str(stdout), 'completeness': 'observed',
               'semantics': 'unverified', 'aggregate': False} if parsed['usage'] is not None
-             else _record_killed_usage(thread))
+             else (run['usage'] if app_transport.transport(job) == app_transport.NAME else _record_killed_usage(thread)))
     store.patch_run(run['run_id'], thread_id=thread, ended=time.time(), exit_code=run.get('exit_code'),
                     stop_reason=run.get('stop_reason') or reason, events=parsed['events'], usage=usage,
                     errors=parsed['errors'])
@@ -2375,6 +2415,10 @@ def summary(store, job):
             'trial_settings': list(TRIAL_SETTINGS)}
     if run.get('tmp_slot'):
         value['tmp_slot'] = Path(run['tmp_slot']['path']).name
+    if app_transport.transport(job) == app_transport.NAME:
+        value.update(transport=app_transport.NAME,
+                     active_turn_id=run.get('active_turn') if app_transport.active(job, run) else None,
+                     steer_delivery=app_transport.job_status(store, run))
     if job.get('reason') == 'supervisor_lost' and job.get('supervisor_error'):
         value['supervisor_error'] = job['supervisor_error']
     if job.get('apply_recovery'):
@@ -2388,12 +2432,22 @@ def summary(store, job):
 
 
 def request_status(store, request_id):
-    row = store.db.execute('SELECT status,result,job_id,op_id,attempt_id,run_id FROM requests WHERE request_id=?',
+    row = store.db.execute('SELECT status,result,job_id,op_id,attempt_id,run_id,command FROM requests WHERE request_id=?',
                            (request_id,)).fetchone()
     if not row:
         return {'request_id': request_id, 'status': 'unknown', 'result': None}
-    return dict(zip(('status', 'result', 'job_id', 'op_id', 'attempt_id', 'run_id'),
-                    (row[0], json.loads(row[1]) if row[1] else None, *row[2:])), request_id=request_id)
+    value = dict(zip(('status', 'result', 'job_id', 'op_id', 'attempt_id', 'run_id'),
+                     (row[0], json.loads(row[1]) if row[1] else None, *row[2:6])), request_id=request_id)
+    if row[6] == 'steer':
+        saved = value['result']
+        if saved and saved.get('rejected'):
+            value.update(rejected=True, reason=saved['reason'], job_reason=saved.get('job_reason'),
+                         code=saved['code'], steer_delivery=None)
+            if 'next' in saved:
+                value['next'] = saved['next']
+        else:
+            value['steer_delivery'] = app_transport.status(store, request_id, row[2])
+    return value
 
 
 def request_fingerprint(command, job_id, options):
@@ -2407,7 +2461,7 @@ def request_fingerprint(command, job_id, options):
     return digest(canonical({'command': command, 'job_id': job_id, 'arguments': arguments}))
 
 
-def rejection(store, job_id, error):
+def rejection(store, job_id, error, *, steer=False):
     result = {'job_id': job_id, 'state': 'error', 'reason': str(error), 'result_path': None,
               'revision': None, 'responsible': {'kind': 'session', 'id': None, 'epoch': 1}}
     if job_id:
@@ -2415,6 +2469,10 @@ def rejection(store, job_id, error):
             result.update(summary(store, store.get(job_id)))
         except HarnessError:
             pass
+    if steer:
+        result['job_reason'] = result['reason'] if result['state'] != 'error' else None
+        if error.next_action:
+            result['next'] = error.next_action
     result.update(rejected=True, code=error.code, reason=str(error))
     return result
 
@@ -2484,7 +2542,8 @@ def _accept_request(store, command, job_id, options, action, *, request_id=None,
                         'UPDATE jobs SET state=state WHERE job_id=? AND revision=? AND responsible_epoch=?',
                         (job_id, expected, expect_epoch)).rowcount
                 if not changed:
-                    raise HarnessError('revision 또는 epoch 불일치', 4, job_id)
+                    hint = '입니다. status에서 최신 revision과 epoch를 확인하세요.' if command == 'steer' else ''
+                    raise HarnessError('revision 또는 epoch 불일치' + hint, 4, job_id)
                 if store.db.execute('SELECT 1 FROM ops WHERE job_id=?', (job_id,)).fetchone():
                     raise HarnessError('진행 중 명령 있음', 4, job_id)
                 owner = job.get('responsible', {})
@@ -2521,7 +2580,9 @@ def _accept_request(store, command, job_id, options, action, *, request_id=None,
             if lc.storage_error(exc):
                 raise
             error = exc if isinstance(exc, HarnessError) else HarnessError(str(exc), 2, job_id)
-            result = rejection(store, job_id, error)
+            result = rejection(store, job_id, error, steer=command == 'steer')
+            if command == 'steer':
+                result.update(request_id=request_id, request_status='finished')
             external = False
         store.db.execute("""INSERT INTO requests
             (request_id,command,fingerprint,status,result,job_id,op_id,attempt_id,run_id)
@@ -3060,7 +3121,7 @@ def parse_args(argv):
     a = sub.add_parser('start')
     a.add_argument('--instruction', required=True)
     a.add_argument('--request-id', required=True)
-    for cmd in ('wait', 'result', 'cancel', 'resume', 'apply', 'recover-apply', 'close', 'handoff', 'take', '_supervise'):
+    for cmd in ('wait', 'result', 'cancel', 'resume', 'apply', 'recover-apply', 'close', 'handoff', 'take', 'steer', '_supervise'):
         a = sub.add_parser(cmd)
         a.add_argument('job_id')
         if cmd == '_supervise':
@@ -3068,15 +3129,18 @@ def parse_args(argv):
         if cmd not in ('wait', '_supervise'):
             a.add_argument('--request-id', required=cmd != 'result')
             a.add_argument('--expect-revision', type=int, required=cmd != 'result')
-            a.add_argument('--expect-epoch', '--owner-epoch', dest='expect_epoch', type=int, default=1)
+            a.add_argument('--expect-epoch', '--owner-epoch', dest='expect_epoch', type=int, default=1,
+                           required=cmd == 'steer')
         if cmd == 'wait':
             a.add_argument('--timeout', type=float)
         elif cmd == 'result':
             a.add_argument('--reviewed')
         elif cmd == 'cancel':
             a.add_argument('--reason', required=True)
-        elif cmd == 'resume':
+        elif cmd in ('resume', 'steer'):
             a.add_argument('--input', required=True)
+            if cmd == 'steer':
+                a.add_argument('--expect-run', required=True)
         elif cmd == 'apply':
             a.add_argument('--reviewed-hash', required=True)
             a.add_argument('--verification')
@@ -3140,7 +3204,7 @@ def main(argv=None):
             result.update(job_id=None, state='obligations', reason='', result_path=str(state_dir()), session_id=sid)
             print(json.dumps(result, ensure_ascii=False))
             return 0
-        if args.command in ('start','resume','take','apply','recover-apply','close','cancel','handoff','wait') or (args.command == 'result' and args.reviewed is not None):
+        if args.command in ('start','resume','take','apply','recover-apply','close','cancel','handoff','wait','steer') or (args.command == 'result' and args.reviewed is not None):
             try:
                 lc.caller()
             except (ValueError, OSError) as exc:
@@ -3157,9 +3221,16 @@ def main(argv=None):
             return 0
         request = {k: getattr(args, k) for k in ('request_id', 'expect_revision', 'expect_epoch') if hasattr(args, k)}
         if args.command == 'remote':
+            remote_args = args.remote_args
+            if remote_args[:1] == ['--local-dir']:
+                remote_args = remote_args[2:]
+            if remote_args[:1] == ['steer']:
+                raise HarnessError(app_transport.REMOTE_HINT, 4, remote_args[1] if len(remote_args) > 1 else None)
             result, code = remote.execute(store, args.host, args.remote_args)
         elif args.command == '_remote':
             payload = json.load(sys.stdin)
+            if payload.get('command') == 'steer':
+                raise HarnessError(app_transport.REMOTE_HINT, 4, payload.get('job_id'))
             for field in ('owner_session','owner_epoch'):
                 if getattr(args,field) is not None and getattr(args,field) != payload.get(field):
                     raise HarnessError('원격 요청 헤더 불일치', 2)
@@ -3178,8 +3249,8 @@ def main(argv=None):
             result, code = wait_job(store, args.job_id, args.timeout)
         elif args.command == 'status':
             if args.request_id:
-                result = dict(state='request', reason='', result_path=str(store.root),
-                              **request_status(store, args.request_id))
+                result = dict(state='request', reason='', result_path=str(store.root))
+                result.update(request_status(store, args.request_id))
                 result.setdefault('job_id', None)
             else:
                 result = (summary(store, store.get(args.job_id)) if args.job_id else
@@ -3191,6 +3262,8 @@ def main(argv=None):
             result, code = summary(store, store.get(args.job_id)), 0
         elif args.command == 'resume':
             result, code = resume_job(store, args.job_id, args.input, **request)
+        elif args.command == 'steer':
+            result, code = app_transport.steer(store, args.job_id, args.input, args.expect_run, **request)
         elif args.command == 'recover-apply':
             result, code = recover_apply(store, args.job_id, 'rollback' if args.rollback else 'forward', **request)
         elif args.command == 'apply':
@@ -3213,8 +3286,12 @@ def main(argv=None):
         result = {'job_id': job_id, 'state': 'error', 'reason': str(e), 'result_path': None}
         if store and job_id:
             try:
-                result = summary(store, store.get(job_id))
-                result['reason'] = str(e)
+                if args and args.command == 'steer' and isinstance(e, HarnessError):
+                    result = rejection(store, job_id, e, steer=True)
+                    result['request_id'] = args.request_id
+                else:
+                    result = summary(store, store.get(job_id))
+                    result['reason'] = str(e)
             except Exception:
                 pass
         if code == 5:
@@ -3235,6 +3312,7 @@ def main(argv=None):
 
 
 apply_v2.h = sys.modules[__name__]
+app_transport.h = sys.modules[__name__]
 migration.h = sys.modules[__name__]
 retention.h = sys.modules[__name__]
 
