@@ -793,16 +793,24 @@ class Store:
             with self.transaction():
                 self.put(job)
             return
-        row = self.db.execute('SELECT revision,data FROM jobs WHERE job_id=?', (job['job_id'],)).fetchone()
+        if not job.get('remote_managed'):
+            job.setdefault('responsible', {'kind': 'session', 'id': None, 'epoch': 1})
+        row = self.db.execute('SELECT revision,data,responsible_epoch FROM jobs WHERE job_id=?',
+                              (job['job_id'],)).fetchone()
+        revised = not row
         if row:
             original = json.loads(row[1])
             for field in ('created_by', 'origin_cwd'):
                 if field in original:
                     job[field] = original[field]
-        job['revision'] = (row[0] + (job['job_id'] not in self._revised)) if row else 1
-        self._revised.add(job['job_id'])
-        if not job.get('remote_managed'):
-            job.setdefault('responsible', {'kind': 'session', 'id': None, 'epoch': 1})
+            if not original.get('remote_managed'):
+                original.setdefault('responsible', {'kind': 'session', 'id': None})['epoch'] = row[2]
+            fields = {'state', 'reason', 'responsible', 'reviewed_hash', 'bundle_path', 'change_hash', 'apply_result'}
+            fields.update(key for key in original.keys() | job.keys() if key.startswith('legacy_'))
+            revised = any(original.get(field) != job.get(field) for field in fields)
+        job['revision'] = (row[0] + (revised and job['job_id'] not in self._revised)) if row else 1
+        if revised:
+            self._revised.add(job['job_id'])
         job['updated'] = time.time()
         self.db.execute("""INSERT INTO jobs
             (job_id,state,created,updated,instruction_hash,data,revision,responsible_epoch,
@@ -864,7 +872,8 @@ class Store:
                'model_reason': job['instruction']['model_reason'],
                'reasoning_effort': job['instruction']['reasoning_effort'], 'thread_id': job.get('thread_id'),
                'cli_version': '0.162.1 help contract; runtime version unverified',
-               'usage': {'values': None, 'source': None, 'completeness': 'unknown', 'aggregate': False}}
+               'usage': {'values': None, 'source': None, 'completeness': 'unknown', 'aggregate': False},
+               'report_repair_errors': job.get('report_errors', []) if job.get('reason') == 'report_contract' else []}
         self.put_run(run)
         job['latest_run_id'] = run_id
         job['raw_paths'] = job.get('raw_paths', []) + [str(raw)]
@@ -1456,17 +1465,23 @@ def run_harness_checks(store, job, run, permissions):
         return []
     if not job['instruction']['checks']:
         return []
-    temporary = allocate_run_tmp(store, job, run, 'check-copy')
-    work = temporary / 'tree'
-    copy_id = plan_resource(store, job, run['run_id'], 'check_copy', {'path': str(work)},
-                            details={'raw': run['artifact_dir'], 'parent': str(temporary)})
-    shutil.copytree(job['work_dir'], work, symlinks=True)
-    activate_resource(store, copy_id, folder_identity(work))
-    copied = dict(job, work_dir=str(work))
-    return _run_harness_checks(store, copied, run, permissions)
+    copied = job
+    preparation_error = None
+    if any(check['actor'] == 'harness' for check in job['instruction']['checks']):
+        try:
+            temporary = allocate_run_tmp(store, job, run, 'check-copy')
+            work = temporary / 'tree'
+            copied = dict(job, work_dir=str(work))
+            copy_id = plan_resource(store, job, run['run_id'], 'check_copy', {'path': str(work)},
+                                    details={'raw': run['artifact_dir'], 'parent': str(temporary)})
+            shutil.copytree(job['work_dir'], work, symlinks=True)
+            activate_resource(store, copy_id, folder_identity(work))
+        except (OSError, ValueError, HarnessError, sqlite3.Error) as exc:
+            preparation_error = 'check_preparation_error: ' + str(exc)
+    return _run_harness_checks(store, copied, run, permissions, preparation_error=preparation_error)
 
 
-def _run_harness_checks(store, job, run, permissions):
+def _run_harness_checks(store, job, run, permissions, *, preparation_error=None):
     """Dispatcher observations only; never fall back to unsandboxed execution."""
     work = Path(job['work_dir'])
     raw = Path(run['artifact_dir'])
@@ -1491,6 +1506,8 @@ def _run_harness_checks(store, job, run, permissions):
         proc = None
         check_tmp = None
         try:
+            if preparation_error is not None:
+                raise HarnessError(preparation_error)
             check_tmp = allocate_run_tmp(store, job, run, 'check-' + str(index))
             permissions = permission_args(job['instruction'], work, None,
                                           store.root, job.get('mcp_names', []), check_tmp)
@@ -1592,7 +1609,7 @@ def _run_harness_checks(store, job, run, permissions):
         store.patch(job['job_id'], verification=records)
     # A check may write within edit permissions. Its result cannot certify a
     # different tree from the already preserved change bundle.
-    if any(c['actor'] == 'harness' for c in job['instruction']['checks']):
+    if preparation_error is None and any(c['actor'] == 'harness' for c in job['instruction']['checks']):
         try:
             unchanged = digest(canonical(snapshot(work))) == job['checkpoint_hash']
             tree_error = 'workspace_changed' if not unchanged else None
@@ -1607,6 +1624,7 @@ def _run_harness_checks(store, job, run, permissions):
         for index, record in enumerate(records):
             if record['actor'] == 'harness':
                 save_json(raw / ('check-' + str(index) + '.json'), record)
+    if any(record['actor'] == 'harness' for record in records):
         write_manifest(raw, run)
     return records
 
@@ -1831,11 +1849,23 @@ def execute(store, job):
             'trial_settings': list(TRIAL_SETTINGS)})
         cmd = command_for(job, run, report_path, args)
         save_json(raw / 'command.json', cmd)
+        repair_errors = run.get('report_repair_errors')
+        if repair_errors is None and run['sequence'] > 1 and job.get('report_errors'):
+            # Older queued resumes lack the repair instructions captured at admission.
+            previous = store.db.execute('SELECT run_id FROM runs WHERE job_id=? AND sequence=?',
+                                        (job['job_id'], run['sequence'] - 1)).fetchone()
+            if previous:
+                prior = store.run(previous[0])
+                prior_reason = prior.get('stop_reason')
+                with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                    prior_reason = read_json(Path(prior['artifact_dir']) / 'execution.json')['stop_reason']
+                if prior_reason == 'report_contract':
+                    repair_errors = job['report_errors']
         prompt = worker_prompt(Path(run['input_path']).read_text(), first_run=run['sequence'] == 1, outputs=outputs,
                                previous_outputs=previous_outputs,
                                excluded_secrets=job.get('excluded_secrets', []),
                                acceptance_criteria=job['instruction'].get('acceptance_criteria', []),
-                               report_errors=job.get('report_errors', []))
+                               report_errors=repair_errors)
         def on_spawn(identity):
             if not identity:
                 raise HarnessError('일꾼 시작 식별 실패')
@@ -1886,7 +1916,9 @@ def execute(store, job):
                      'idle_timeout', 'total_timeout', 'usage_limit', 'transient_error'} else 'failed')
         if state in RESUMABLE and not resumable(latest):
             state = 'failed'
-        verification = ([] if reason == 'cancelled' else run_harness_checks(store, latest, run, args))
+        verification = []
+        if state == 'review_ready' or (state == 'awaiting_continue' and reason == 'partial'):
+            verification = run_harness_checks(store, latest, run, args)
         failed = {v['id'] for v in verification if v['actor'] == 'harness' and not v.get('passed')}
         if state == 'review_ready' and any(c['required'] and c['id'] in failed for c in job['instruction']['checks']):
             state = 'awaiting_continue' if resumable(latest) else 'failed'

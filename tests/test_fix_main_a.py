@@ -1,0 +1,203 @@
+"""Regression tests for the supervisor's resume and verification decisions."""
+import contextlib
+import errno
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import harness as h
+from tests.test_lifecycle_v2 import report
+
+
+class MainFixTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        temporary = tempfile.TemporaryDirectory(prefix='harness-main-', dir=os.environ.get('TMPDIR', tempfile.gettempdir()))
+        self.base = Path(stack.enter_context(temporary)).resolve()
+        stack.enter_context(mock.patch.dict(os.environ, HARNESS_STATE_DIR=str(self.base / 'state'),
+                                            HARNESS_WORKER_HOME=str(self.base / 'worker')))
+        stack.enter_context(mock.patch.object(h.lc, 'write_snapshots'))
+        self.store = h.Store()
+        self.addCleanup(self.store.db.close)
+        self.work = self.base / 'work'
+        self.work.mkdir()
+        self.input = self.base / 'input.txt'
+        self.input.write_text('파일 작업을 이어서 한다')
+        self.allocate_tmp = mock.Mock(return_value=self.base)
+        instruction = dict(mode='edit', model='fake', model_reason='오프라인 시험',
+                           reasoning_effort='low', acceptance_criteria=['파일 수정'],
+                           write_scope=['doc.txt'], checks=[])
+        self.job = dict(job_id='job', created=1, instruction_hash='instruction',
+                        target_dir=str(self.work), work_dir=str(self.work), policy_hash='policy',
+                        state='running', thread_id='thread', mcp_names=[], instruction=instruction)
+        self.store.put(self.job)
+        with self.store.transaction():
+            self.store.add_run(self.job, self.input)
+            self.store.put(self.job)
+
+    def execute(self, worker):
+        h.materialize_raw(self.store, self.job)
+        self.store.patch('job', state='running')
+        with contextlib.ExitStack() as stack:
+            for obj, name, value in (
+                    (h, 'check_worker_home', None), (h, 'prepare', None),
+                    (h, 'policy_fingerprint', 'policy'), (h, 'permission_args', []),
+                    (h, 'command_for', ['fake']), (h, 'model_cli_env', {}),
+                    (h.brain_search, 'SearchIndex', None),
+                    (h.brain_search, 'SearchRelay', contextlib.nullcontext())):
+                stack.enter_context(mock.patch.object(obj, name, return_value=value))
+            stack.enter_context(mock.patch.object(h, 'run_guarded', side_effect=worker))
+            stack.enter_context(mock.patch.object(h, 'allocate_run_tmp', self.allocate_tmp))
+            h.execute(self.store, self.store.get('job'))
+        return self.store.get('job')
+
+    def worker(self, value=None, *, scope_violation=False, rc=0, stop=None):
+        def run(cmd, *, raw, **kwargs):
+            (self.work / 'doc.txt').write_text('일꾼이 수정한 파일')
+            outside = self.work / 'outside.txt'
+            if scope_violation:
+                outside.write_text('범위 밖 파일')
+            else:
+                outside.unlink(missing_ok=True)
+            events = [{'type': 'thread.started', 'thread_id': 'thread'},
+                      {'type': 'turn.completed', 'usage': {}}]
+            (raw / 'stdout.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            (raw / 'stderr.txt').write_text('')
+            if value is not None:
+                h.save_json(raw / 'report.json', value)
+            return rc, stop
+        return run
+
+    def set_checks(self, *, required=True):
+        self.check = dict(id='verify', actor='harness', cwd='.', required=required,
+                          command=['/usr/bin/python3', '-c', 'pass'])
+        instruction = dict(self.job['instruction'], checks=[self.check])
+        self.job = self.store.patch('job', instruction=instruction)
+
+    def test_resume_restricts_file_work_only_for_report_contract(self):
+        for reason in ('idle_timeout', 'total_timeout', 'usage_limit', 'transient_error',
+                       'supervisor_lost', 'report_contract'):
+            with self.subTest(reason=reason):
+                self.job = self.store.patch('job', state='awaiting_continue', reason=reason,
+                                            report_errors=['이전 실행의 보고 오류'])
+                with self.store.transaction():
+                    h.enqueue(self.store, self.job, self.input)
+                observed = mock.Mock(side_effect=self.worker(rc=1, stop='usage_limit'))
+                self.assertEqual(self.execute(observed)['reason'], 'usage_limit')
+                observed.assert_called_once()
+                prompt = observed.call_args.kwargs['input']
+                repair = reason == 'report_contract'
+                self.assertEqual('파일 작업을 더 하지 말고 보고만 다시 작성하라' in prompt, repair)
+                self.assertEqual('이전 실행의 보고 오류' in prompt, repair)
+                self.assertTrue(prompt.endswith('파일 작업을 이어서 한다'))
+
+    def test_legacy_queued_resume_uses_prior_final_reason_for_report_repair(self):
+        for reason in ('report_contract', 'supervisor_lost'):
+            with self.subTest(reason=reason):
+                h.materialize_raw(self.store, self.job)
+                prior = self.store.patch_run(self.job['latest_run_id'], stop_reason='supervisor_lost')
+                h.save_json(Path(prior['artifact_dir']) / 'execution.json', {'stop_reason': reason})
+                self.job = self.store.patch('job', state='awaiting_continue', reason=reason,
+                                            report_errors=['이전 실행의 보고 오류'])
+                with self.store.transaction():
+                    h.enqueue(self.store, self.job, self.input)
+                queued = self.store.run(self.job['latest_run_id'])
+                del queued['report_repair_errors']
+                self.store.put_run(queued)
+                observed = mock.Mock(side_effect=self.worker(rc=1, stop='usage_limit'))
+                self.assertEqual(self.execute(observed)['reason'], 'usage_limit')
+                prompt = observed.call_args.kwargs['input']
+                self.assertEqual('보고만 다시 작성' in prompt, reason == 'report_contract')
+
+    def test_cleanup_release_keeps_revision_from_review_ready_result(self):
+        self.job = self.store.patch('job', state='review_ready', cleanup={'pending': True})
+        rid = h.plan_resource(self.store, self.job, self.job['latest_run_id'], 'temporary',
+                              {'path': str(self.base / 'released')})
+        before = h.summary(self.store, self.store.get('job'))
+        h._reconciler.resource_state(self.store, rid, 'released')
+        after = h.summary(self.store, self.store.get('job'))
+        self.assertEqual(after['cleanup'], {'ok': True, 'retained': False})
+        self.assertEqual(after['revision'], before['revision'])
+
+    def test_disposition_fields_alone_increment_revision_once_per_transaction(self):
+        for fields in (dict(state='review_ready'), dict(reason='completed'),
+                       dict(responsible={'kind': 'owner', 'id': None, 'epoch': 2}),
+                       dict(reviewed_hash='reviewed'), dict(bundle_path='bundle'),
+                       dict(change_hash='result'), dict(legacy_suspect=True),
+                       dict(apply_result={'attempt': 'completed-attempt'})):
+            with self.subTest(fields=fields):
+                before = self.store.get('job')['revision']
+                with self.store.transaction():
+                    self.store.patch('job', summary='진행 기록')
+                    self.assertEqual(self.store.get('job')['revision'], before)
+                    self.store.patch('job', **fields)
+                    self.store.patch('job', **fields)
+                self.assertEqual(self.store.get('job')['revision'], before + 1)
+                self.store.patch('job', **fields)
+                self.assertEqual(self.store.get('job')['revision'], before + 1)
+
+    def assert_check_preparation_failure(self, *, required):
+        self.set_checks(required=required)
+        value = report()
+        final = self.execute(self.worker(value))
+        expected = ('awaiting_continue', 'checks_failed') if required else ('review_ready', 'completed')
+        self.assertEqual((final['state'], final['reason']), expected)
+        self.assertTrue(h.resumable(final))
+        self.assertEqual(h.checked_bundle(final)['entries'][0]['path'], 'doc.txt')
+        run = self.store.run(final['latest_run_id'])
+        raw = Path(run['artifact_dir'])
+        self.assertEqual(h.read_json(raw / 'report.json'), value)
+        self.assertEqual(h.digest(h.canonical(h.snapshot(self.work))), final['checkpoint_hash'])
+        record, = run['verification']
+        self.assertEqual(final['verification'], [record])
+        self.assertEqual(h.read_json(raw / 'check-0.json'), record)
+        self.assertEqual(h.read_json(raw / 'execution.json')['verification'], [record])
+        h.verify_manifest(raw)
+        self.assertEqual(record['change_hash'], final['change_hash'])
+        self.assertFalse(record['passed'])
+        self.assertIsNone(record['exit_code'])
+        self.assertIn('check_preparation_error', record['error'])
+        self.assertIn('injected', record['error'])
+        if required:
+            with self.assertRaisesRegex(h.HarnessError, '필수 harness 검증 미충족'):
+                h.verify_evidence(self.store, final, None)
+        else:
+            self.assertEqual(h.verify_evidence(self.store, final, None), [record])
+
+    def test_copy_failure_keeps_worker_result_available_for_review_and_retry(self):
+        with mock.patch.object(h.shutil, 'copytree', side_effect=OSError(errno.ENOSPC, 'injected copy error')):
+            self.assert_check_preparation_failure(required=True)
+
+    def test_check_temp_failure_keeps_optional_check_from_blocking_review(self):
+        self.allocate_tmp.side_effect = [self.base, h.HarnessError('injected temp error')]
+        self.assert_check_preparation_failure(required=False)
+
+    def test_checks_only_run_for_completed_and_usable_partial_results(self):
+        self.set_checks()
+        partial = dict(report('partial'), remaining_work=[dict(id='W1', what='남은 파일', criteria=['C1'])])
+        question = dict(report('blocked'), blocking_questions=[dict(id='Q1', question='어느 파일인가요?',
+                                                                    why='필수 선택', blocks=['C1'])])
+        blocked = dict(report('blocked'), blockers=[dict(id='B1', what='자료 누락', needs='자료')])
+        cases = [
+            (report(), {}, 'review_ready', 'completed', True),
+            (partial, {}, 'awaiting_continue', 'partial', True),
+            (partial, {'scope_violation': True}, 'failed', 'scope_violation', False),
+            (question, {}, 'awaiting_input', 'blocking_questions', False),
+            (blocked, {}, 'awaiting_continue', 'blockers', False),
+            (report('failed'), {}, 'failed', 'failed', False),
+            (None, {}, 'awaiting_continue', 'report_contract', False),
+            (None, {'rc': 1, 'stop': 'idle_timeout'}, 'awaiting_continue', 'idle_timeout', False),
+            (report(), {'rc': 1}, 'failed', 'execution_error', False),
+        ]
+        for value, kwargs, state, reason, should_run in cases:
+            with self.subTest(reason=reason), mock.patch.object(h, 'run_harness_checks', return_value=[]) as checks:
+                self.job = self.store.get('job')
+                with self.store.transaction():
+                    h.enqueue(self.store, self.job, self.input)
+                final = self.execute(self.worker(value, **kwargs))
+                self.assertEqual((final['state'], final['reason']), (state, reason))
+                self.assertEqual(checks.call_count, int(should_run))
