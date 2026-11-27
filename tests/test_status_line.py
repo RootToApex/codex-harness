@@ -78,6 +78,44 @@ class StatusLineTests(unittest.TestCase):
         self.assertEqual(output, '')
         print('STATUS_LINE_EXAMPLE empty=' + repr(output) + ' elapsed_ms=%.2f' % elapsed)
 
+    def test_recent_stop_hook_error_is_shown_only_for_its_session(self):
+        folder = self.state / 'stop-hook-errors'
+        folder.mkdir()
+        record = {'type': 'TypeError', 'error': '오류 원문은 표시하지 않음', 'at': time.time()}
+        (folder / 'other-session.json').write_text(json.dumps(record))
+        self.assertEqual(self.cli()[0], '')
+        marker = folder / 'test-session.json'
+        marker.write_text(json.dumps(record))
+        self.assertEqual(self.cli()[0], 'Codex · 종료훅 오류\n')
+        debug = json.loads(self.cli('--json')[0])
+        self.assertTrue(debug['stop_hook_error'])
+        self.assertNotIn(record['error'], json.dumps(debug, ensure_ascii=False))
+        self.job(state='queued')
+        output, _ = self.cli()
+        self.assertIn('⏸1', output)
+        self.assertIn('종료훅 오류', output)
+
+    def test_stop_hook_error_ignores_expired_malformed_and_unreadable_records(self):
+        folder = self.state / 'stop-hook-errors'
+        folder.mkdir()
+        marker = folder / 'test-session.json'
+        self.job(state='queued')
+        record = {'type': 'TypeError', 'error': 'fixture', 'at': time.time() - 4 * 86400}
+        for raw in (json.dumps(record).encode(), b'\xff', b'[' * 2000, b'x' * 5000):
+            with self.subTest(raw=raw[:12]):
+                marker.write_bytes(raw)
+                output, _ = self.cli()
+                self.assertIn('⏸1', output)
+                self.assertNotIn('종료훅 오류', output)
+        marker.unlink()
+        os.mkfifo(marker)
+        output, _ = self.cli()
+        self.assertIn('⏸1', output)
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(status_line.os, 'open', side_effect=PermissionError):
+            result = status_line.collect('test-session')
+        self.assertIn('⏸1', status_line.render(result))
+        self.assertFalse(result['stop_hook_error'])
+
     def test_running_and_queued(self):
         self.job()
         self.job('j2', 'queued')

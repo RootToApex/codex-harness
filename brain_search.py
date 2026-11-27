@@ -11,6 +11,8 @@ import threading
 import time
 
 LIMIT = 65536
+OUTPUT_LIMIT = 12000
+TRUNCATION_NOTICE = '\n(중계 출력 잘림 · 최대 12,000자)\n'
 WRITE_TIMEOUT = 1
 BRAIN_PYTHON = '/usr/bin/python3'
 SEARCH_TIMEOUT = 30
@@ -178,7 +180,9 @@ class SearchRelay:
         return not response
 
     def respond(self, identity, code, output):
-        response = json.dumps(dict(id=identity, code=code, output=output[:12000]), ensure_ascii=False).encode() + b'\n'
+        if len(output) > OUTPUT_LIMIT:
+            output = output[:OUTPUT_LIMIT - len(TRUNCATION_NOTICE)] + TRUNCATION_NOTICE
+        response = json.dumps(dict(id=identity, code=code, output=output), ensure_ascii=False).encode() + b'\n'
         if self.write_response(response):
             return code
         if self.stop.is_set():
@@ -206,6 +210,8 @@ class SearchRelay:
                 continue
             while b'\n' in pending and not self.stop.is_set():
                 line, pending = pending.split(b'\n', 1)
+                if not line:
+                    continue
                 request = {}
                 started = time.monotonic()
                 if hasattr(self.search, 'timings'):

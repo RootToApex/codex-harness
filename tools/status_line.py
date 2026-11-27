@@ -5,12 +5,16 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
+import stat
 import sys
 import time
 
 TAIL_BYTES = 256 * 1024
 STATE_READ_ERROR = '상태 읽기 실패'
+STOP_HOOK_ERROR_TTL = 3 * 86400
+STOP_HOOK_ERROR_BYTES = 8192
 
 
 def object_json(raw):
@@ -26,6 +30,28 @@ def number(value):
         if math.isfinite(value) and value >= 0:
             return value
     return None
+
+
+def recent_stop_hook_error(state, session_id):
+    if not isinstance(session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', session_id):
+        return False
+    path = state / 'stop-hook-errors' / (session_id + '.json')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            raw = stream.read(STOP_HOOK_ERROR_BYTES + 1)
+        if len(raw) > STOP_HOOK_ERROR_BYTES:
+            return False
+        record = object_json(raw)
+        at = record.get('at')
+        now = time.time()
+        return (record.get('type') in ('AttributeError', 'TypeError', 'NameError')
+                and isinstance(record.get('error'), str)
+                and type(at) in (int, float) and now - STOP_HOOK_ERROR_TTL <= at <= now)
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def stdout_info(artifact_dir):
@@ -109,6 +135,7 @@ def collect(session_id=None):
     worker = Path(os.environ.get('HARNESS_WORKER_HOME', '~/.codex-worker')).expanduser()
     result = {'counts': dict.fromkeys(('running', 'queued', 'awaiting_input', 'awaiting_continue', 'review_ready', 'failed', 'apply_interrupted'), 0), 'jobs': [],
               'owner': 0, 'orphaned': 0, 'cleanup_failed': 0, 'storage_failed': 0, 'remote_unconfirmed': 0}
+    result['stop_hook_error'] = recent_stop_hook_error(state, session_id)
     db = None
     try:
         path = state.absolute() / 'harness.sqlite3'
@@ -218,8 +245,11 @@ def compact(value):
 
 def render(result):
     counts = result['counts']
+    hook_notice = ' · 종료훅 오류' if result.get('stop_hook_error') else ''
     if not any(counts.values()) and not any(result.get(k, 0) for k in ('owner', 'cleanup_failed', 'storage_failed','remote_unconfirmed','remote_error')):
-        return 'Codex ?' if result.get('error') else ''
+        if result.get('error'):
+            return 'Codex ?' + hook_notice
+        return 'Codex' + hook_notice if hook_notice else ''
     text = 'Codex 내 ' + ' '.join(symbol + str(counts[key]) for key, symbol in
                              (('running', '▶'), ('queued', '⏸'), ('awaiting_input', '❓'), ('awaiting_continue', '🔁')) if counts[key])
     pending = sum(counts.get(k, 0) for k in ('review_ready', 'failed', 'apply_interrupted'))
@@ -246,7 +276,7 @@ def render(result):
         text += '(새 ' + compact(total('new_tokens', True)) + '·출력 ' + compact(total('output_tokens', True)) + ')'
     if result.get('error'):
         text += ' · ?'
-    return text
+    return text + hook_notice
 
 
 def main():
@@ -265,4 +295,6 @@ def main():
 
 
 if __name__ == '__main__':
+    if not signal.getitimer(signal.ITIMER_REAL)[0]:
+        signal.alarm(1)
     sys.exit(main())

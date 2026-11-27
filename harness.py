@@ -48,11 +48,20 @@ PASS_ENV = ('PATH', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
             'TERM', '__CF_USER_TEXT_ENCODING')
 SECRET_HOME = ('.ssh', '.config/gh', 'Library/Keychains', '.aws', '.docker',
                '.gnupg', '.claude', '.netrc', '.git-credentials', '.npmrc',
-               '.gradle/gradle.properties', '.claude.json', '.codex/auth.json')
+               '.gradle/gradle.properties', '.claude.json', '.codex/auth.json',
+               '.kube', '.config/gcloud', '.azure', '.terraform.d', '.zsh_history', '.bash_history',
+               '.codex/sessions', '.codex-worker/sessions')
 SECRET_NAMES = ('.env*', '*.pem', '*.key', '*.p12', '*.keystore', '*.jks', 'id_rsa*',
                 'id_ed25519*', 'credentials*', 'pem', 'key', 'p12',
-                'keystore', 'jks', '.netrc', '.git-credentials', '.npmrc', 'auth.json')
-SECRET_DIRS = ('.ssh', '.aws', '.gnupg', '.docker', '.claude')
+                'keystore', 'jks', '.netrc', '.git-credentials', '.npmrc', 'auth.json',
+                'id_ecdsa', 'id_ecdsa.pub', 'id_ecdsa-cert.pub', 'id_ecdsa_sk',
+                'id_ecdsa_sk.pub', 'id_ecdsa_sk-cert.pub', 'id_dsa', 'id_dsa.pub', 'id_dsa-cert.pub',
+                'id_ecdsa*.bak', 'id_dsa*.bak', 'id_ecdsa*.old', 'id_dsa*.old',
+                '*.p8', '*.pfx', '*.ppk', '.pgpass', '.pypirc', '.vault-token',
+                '*.tfstate', '*.tfstate.backup', '*.tfvars', '*.tfvars.json',
+                'kubeconfig', '.htpasswd', '.zsh_history', '.bash_history')
+SECRET_DIRS = ('.ssh', '.aws', '.gnupg', '.docker', '.claude',
+               '.kube', '.azure', '.terraform.d')
 DISABLED_FEATURES = ('apps', 'plugins', 'browser_use', 'browser_use_external',
                      'browser_use_full_cdp_access', 'in_app_browser', 'computer_use',
                      'multi_agent', 'multi_agent_v2', 'multi_agent_v2_dynamic_tools',
