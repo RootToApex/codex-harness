@@ -1,8 +1,10 @@
 """Offline Codex double. Always invoke with sys.executable, never its script path alone."""
+import errno
 import json
 import os
 import re
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -34,6 +36,11 @@ def main():
     args = sys.argv[1:]
     scenario = os.environ.get('FAKE_CODEX_SCENARIO', 'normal')
     if args and args[0] == 'sandbox':
+        separator = args.index('--')
+        cwd = None
+        for key, value in zip(args[1:separator], args[2:separator]):
+            if key == '-c' and value.startswith('cwd='):
+                cwd = json.loads(value.split('=', 1)[1])
         if os.environ.get('FAKE_CODEX_TRACE'):
             with open(os.environ['FAKE_CODEX_TRACE'], 'a') as f:
                 f.write(json.dumps({'args': args, 'cwd': os.getcwd(), 'pid': os.getpid(),
@@ -50,12 +57,14 @@ def main():
             for fd, name in ((1, 'stdout'), (2, 'stderr')):
                 if output_under_prefix(fd, denied):
                     redirects[name] = subprocess.DEVNULL
-        command = args[args.index('--') + 1:]
+        command = args[separator + 1:]
         if scenario == 'diagnostic_timeout' and args[-1].startswith('import sys,sqlite3;'):
             command = [sys.executable, '-c',
-                       "import sys,time; print('diagnostic partial',flush=True); "
-                       "print('diagnostic error',file=sys.stderr,flush=True); time.sleep(30)"]
-        return subprocess.run(command, **redirects).returncode
+                       "import os,signal,sys; from pathlib import Path; "
+                       "print('diagnostic partial',flush=True); "
+                       "print('diagnostic error',file=sys.stderr,flush=True); "
+                       "Path(os.environ['TMPDIR'], 'check-ready').touch(); signal.pause()"]
+        return subprocess.run(command, cwd=cwd, **redirects).returncode
     prompt = sys.stdin.read()
     resumed = 'resume' in args
     thread = args[args.index('resume') + 1] if resumed else '11111111-2222-3333-4444-555555555555'
@@ -66,10 +75,19 @@ def main():
     if scenario != 'no_thread':
         emit({'type': 'thread.started', 'thread_id': thread})
     emit({'type': 'turn.started'})
+    if scenario == 'exit_124':
+        return 124
+    if scenario == 'signal_term':
+        os.kill(os.getpid(), signal.SIGTERM)
     # Both modes deny direct network; use the explicit filesystem write policy.
     fs_arg = next(a for a in args if a.startswith('permissions.harness.filesystem='))
     fs = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', fs_arg.split('=', 1)[1]))
     mode = 'edit' if fs.get(str(Path.cwd() / '.harness-tmp')) == 'write' else 'research'
+    if mode == 'edit' and scenario.startswith('write_eperm:'):
+        path = Path(scenario.split(':', 1)[1])
+        error = PermissionError(errno.EPERM, os.strerror(errno.EPERM), str(path))
+        print('PermissionError: ' + str(error), file=sys.stderr)
+        return 1
     if mode == 'edit' and scenario not in ('no_changes',):
         Path('doc.txt').write_text('resumed\n' if resumed else 'changed\n')
     if scenario == 'nested' or (scenario == 'nested_question' and resumed):
@@ -90,7 +108,7 @@ def main():
             path.write_text('FAKE_SECRET_WORKER_SENTINEL')
     if scenario == 'symlink':
         Path('escape').symlink_to('/etc/passwd')
-    if scenario in ('idle', 'total', 'child', 'killed_usage'):
+    if scenario in ('idle', 'idle_ready', 'total', 'child', 'killed_usage'):
         if scenario == 'child':
             child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])
             Path('.harness-tmp/child.pid').write_text(str(child.pid))
@@ -98,6 +116,9 @@ def main():
             path = Path(os.environ['CODEX_HOME']) / 'sessions/2026/10/15' / ('rollout-test-' + thread + '.jsonl')
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({'payload': {'type': 'token_count', 'info': {'total_token_usage': {'input_tokens': 42}}}}) + '\n')
+        if scenario in ('idle_ready', 'killed_usage'):
+            Path(os.environ['TMPDIR'], 'worker-ready').touch()
+            signal.pause()
         for i in range(1200):
             if scenario == 'total':
                 emit({'type': 'heartbeat', 'n': i})

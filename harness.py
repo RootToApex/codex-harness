@@ -1506,7 +1506,6 @@ def run_guarded(cmd, *, input, cwd, env, timeout, idle_timeout, raw, on_spawn, c
     proc = (launcher or subprocess.Popen)(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, cwd=str(cwd), env=env, start_new_session=True)
     readers = []
-    last_out = [time.monotonic()]
     stop = None
     def pump(stream, path, progress):
         with open(path, 'ab', buffering=0) as dest:
@@ -1530,6 +1529,8 @@ def run_guarded(cmd, *, input, cwd, env, timeout, idle_timeout, raw, on_spawn, c
             proc.stdin.close()
     try:
         on_spawn(proc_identity(proc.pid))
+        # Registration can block before this worker receives its prompt.
+        last_out = [time.monotonic()]
         for stream, name, progress in ((proc.stdout, 'stdout.jsonl', True), (proc.stderr, 'stderr.txt', False)):
             t = threading.Thread(target=pump, args=(stream, raw / name, progress), daemon=True)
             t.start()

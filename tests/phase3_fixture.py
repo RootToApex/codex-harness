@@ -6,11 +6,60 @@ import plistlib
 import signal
 import subprocess
 import sys
+import threading
+import time
+from types import SimpleNamespace
 from unittest import mock
 
 from tests import launchctl_fixture  # Install the process guard in fixture subprocesses too.
 
 ROOT=Path(__file__).resolve().parents[1]
+
+CHECK_READY = "from pathlib import Path; import os; Path(os.environ['TMPDIR'], 'check-ready').touch()"
+
+
+def await_ready(predicate, message):
+    deadline = time.monotonic() + 8
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(message)
+        time.sleep(0.01)
+
+
+def expire_check_on_ready(proc, tmp, check_timeout):
+    wait = proc.wait
+    ready = Path(tmp) / 'check-ready'
+
+    def wait_for_check(timeout=None):
+        if timeout != check_timeout:
+            return wait(timeout=timeout)
+        proc.wait = wait
+        await_ready(ready.is_file, 'check did not signal readiness')
+        raise subprocess.TimeoutExpired(proc.args, timeout)
+
+    proc.wait = wait_for_check
+    return proc
+
+
+def worker_idle_after_ready(run_guarded, h, cmd, **kwargs):
+    ready = Path(kwargs['env']['TMPDIR']) / 'worker-ready'
+    stdout = kwargs['raw'] / 'stdout.jsonl'
+    cancelled = kwargs['cancelled']
+    supervisor = threading.current_thread()
+    elapsed = 0
+
+    def expire_idle():
+        nonlocal elapsed
+        await_ready(lambda: ready.is_file() and
+                    stdout.is_file() and 'thread.started' in stdout.read_text(),
+                    'worker did not complete startup')
+        elapsed = kwargs['idle_timeout']
+        return cancelled()
+
+    clock = SimpleNamespace(monotonic=lambda: elapsed if threading.current_thread() is supervisor else 0,
+                            monotonic_ns=time.monotonic_ns, sleep=time.sleep, time=time.time)
+    with mock.patch.object(h, 'time', clock):
+        return run_guarded(cmd, **dict(kwargs, cancelled=expire_idle))
 
 
 def install(h):
@@ -88,6 +137,20 @@ def install(h):
     patch(h.coalition,'current',lambda rec:rec['boot']=='offline-test-boot')
     patch(h.coalition,'members',members)
     patch(h.coalition,'signal_members',signal_members)
+    scenario = os.environ.get('FAKE_CODEX_SCENARIO')
+    if scenario in ('idle_ready', 'killed_usage'):
+        run_guarded = h.run_guarded
+        patch(h, 'run_guarded', lambda cmd, **kw: worker_idle_after_ready(run_guarded, h, cmd, **kw))
+    if scenario == 'check_timeout_after_ready':
+        guarded_popen = h.guarded_popen
+
+        def launch(store, job, run, kind, command, timeout, **kwargs):
+            proc = guarded_popen(store, job, run, kind, command, timeout, **kwargs)
+            if kind == 'check':
+                expire_check_on_ready(proc, kwargs['env']['TMPDIR'], timeout)
+            return proc
+
+        patch(h, 'guarded_popen', launch)
     def stop():
         for child in children: child.poll()
         for p in reversed(patches): p.stop()

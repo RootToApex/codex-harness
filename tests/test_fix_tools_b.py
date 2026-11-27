@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -109,11 +110,23 @@ class BrainRelayOutputTests(unittest.TestCase):
 
 
 class StatusLineBudgetTests(unittest.TestCase):
-    def test_status_line_exits_within_budget_when_input_stalls(self):
-        with subprocess.Popen([sys.executable, str(ROOT / 'tools/status_line.py')],
+    def test_status_line_exits_on_budget_signal_when_input_stalls(self):
+        code = """
+import runpy, signal, sys
+def announce_alarm(seconds):
+    print(seconds, flush=True)
+    return 0
+signal.alarm = announce_alarm
+runpy.run_path(sys.argv[1], run_name='__main__')
+"""
+        with subprocess.Popen([sys.executable, '-c', code, str(ROOT / 'tools/status_line.py')],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as status:
             try:
+                readable, _, _ = select.select([status.stdout], [], [], 8)
+                self.assertTrue(readable, 'status line did not arm its budget')
+                self.assertEqual(status.stdout.readline(), b'1\n')
+                status.send_signal(signal.SIGALRM)
                 self.assertEqual(status.wait(timeout=2), -signal.SIGALRM)
             finally:
                 if status.poll() is None:

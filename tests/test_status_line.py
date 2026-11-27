@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -295,10 +297,13 @@ class StatusLineTests(unittest.TestCase):
 
     def test_rollback_lock_without_wal(self):
         self.db.execute('BEGIN EXCLUSIVE').close()
-        output, _ = self.cli()
-        # mode=ro reports contention; no immutable bypass of a live database.
-        self.assertEqual(output, 'Codex ?\n')
-        self.db.rollback()
+        self.addCleanup(self.db.rollback)
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(sys, 'stdin', io.StringIO('{"session_id":"test-session"}')), \
+                mock.patch.object(sys, 'argv', [str(SCRIPT)]), contextlib.redirect_stdout(output):
+            self.assertEqual(status_line.main(), 0)
+        self.assertEqual(output.getvalue(), 'Codex ?\n')
 
     def test_operational_error_never_uses_immutable(self):
         for message in ('unable to open database file', 'attempt to write a readonly database', 'database is locked'):

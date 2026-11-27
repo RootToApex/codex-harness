@@ -13,6 +13,7 @@ from unittest import mock
 
 import harness as h
 from tests import launchctl_fixture  # Guard standalone runs of this module too.
+from tests.phase3_fixture import CHECK_READY, await_ready, expire_check_on_ready
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -656,6 +657,17 @@ class DispatcherCheckTests(unittest.TestCase):
             return dict(original(tmp), FAKE_CODEX_DENIED_OUTPUT_PREFIX=str(self.raw.parent))
         return mock.patch.object(h, 'model_cli_env', side_effect=env)
 
+    def check_timeout_after_ready(self, selected_kind='check'):
+        launcher = h.guarded_popen
+
+        def launch(store, job, run, kind, command, timeout, **kwargs):
+            proc = launcher(store, job, run, kind, command, timeout, **kwargs)
+            if kind == selected_kind:
+                expire_check_on_ready(proc, kwargs['env']['TMPDIR'], timeout)
+            return proc
+
+        return mock.patch.object(h, 'guarded_popen', side_effect=launch)
+
     def test_denied_output_prefix_preserves_check_and_diagnostic(self):
         with self.denied_output():
             record = self.run_checks()[0]
@@ -679,9 +691,9 @@ class DispatcherCheckTests(unittest.TestCase):
 
     def test_denied_output_prefix_preserves_timeout_output(self):
         self.check['command'] = [sys.executable, '-c',
-            "import sys,time; print('before timeout',flush=True); "
-            "print('timeout error',file=sys.stderr,flush=True); time.sleep(30)"]
-        with self.denied_output(), mock.patch.dict(os.environ, HARNESS_CHECK_TIMEOUT='0.5'):
+            "import signal,sys; print('before timeout',flush=True); "
+            "print('timeout error',file=sys.stderr,flush=True); " + CHECK_READY + "; signal.pause()"]
+        with self.denied_output(), self.check_timeout_after_ready():
             record = self.run_checks()[0]
         self.assertEqual(record['error'], 'timeout')
         self.assertFalse(record['passed'])
@@ -689,8 +701,8 @@ class DispatcherCheckTests(unittest.TestCase):
         self.assertEqual(Path(record['stderr_path']).read_text(), 'timeout error\n')
 
     def test_denied_output_prefix_preserves_diagnostic_timeout_output(self):
-        with self.denied_output(), mock.patch.dict(os.environ, HARNESS_CHECK_TIMEOUT='0.5',
-                                                   FAKE_CODEX_SCENARIO='diagnostic_timeout'):
+        with self.denied_output(), self.check_timeout_after_ready('diagnostic'), \
+                mock.patch.dict(os.environ, FAKE_CODEX_SCENARIO='diagnostic_timeout'):
             record = self.run_checks()[0]
         self.assertTrue(record['passed'], record)
         diagnostic = record['interpreter_diagnostic']
@@ -755,12 +767,15 @@ class DispatcherCheckTests(unittest.TestCase):
 
     def test_timeout_group_and_invalid_timeout(self):
         self.check['command'] = [sys.executable, '-c',
-            "import subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); print(p.pid,flush=True); time.sleep(30)"]
-        with mock.patch.dict(os.environ, HARNESS_CHECK_TIMEOUT='0.5'):
+            "import signal,subprocess,sys; "
+            "p=subprocess.Popen([sys.executable,'-c','import signal; signal.pause()']); "
+            "print(p.pid,flush=True); " + CHECK_READY + "; signal.pause()"]
+        with self.check_timeout_after_ready():
             result = self.run_checks()[0]
         self.assertEqual(result['error'], 'timeout')
         self.assertFalse(result['passed'])
-        self.assertIsNone(h.proc_identity(int(Path(result['stdout_path']).read_text())))
+        pid = int(Path(result['stdout_path']).read_text())
+        await_ready(lambda: h.proc_identity(pid) is None, 'check descendant did not exit')
         for value in ('0', '-1', 'nan', 'bad'):
             with mock.patch.dict(os.environ, HARNESS_CHECK_TIMEOUT=value):
                 self.assertFalse(self.run_checks()[0]['passed'])
@@ -793,6 +808,20 @@ class DispatcherCheckTests(unittest.TestCase):
         record = self.run_checks()[0]
         self.assertFalse(record['passed'])
         self.assertTrue(record['error'])
+
+    def test_sandbox_check_uses_configured_cwd(self):
+        (self.work / 'sub').mkdir()
+        self.check['cwd'] = 'sub'
+        self.check['command'] = [sys.executable, '-c', 'import os; print(os.getcwd())']
+        launcher = h.guarded_popen
+
+        def launch_from_parent(store, job, run, kind, command, timeout, **kwargs):
+            return launcher(store, job, run, kind, command, timeout, **dict(kwargs, cwd=self.base))
+
+        with mock.patch.object(h, 'guarded_popen', side_effect=launch_from_parent):
+            result = self.run_checks()[0]
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(Path(result['stdout_path']).read_text().strip(), result['cwd'])
 
     def test_missing_command_and_modified_tree(self):
         self.check['command'] = ['/nonexistent/harness-check-command']

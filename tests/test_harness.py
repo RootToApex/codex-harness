@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 import uuid
 from unittest import mock
@@ -20,6 +21,20 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import harness as h
+
+
+class WorkerDeadlineTests(unittest.TestCase):
+    def test_spawn_registration_does_not_spend_worker_idle_budget(self):
+        clock = mock.Mock(return_value=0)
+        def register(_):
+            clock.return_value = 10
+        cancelled = mock.Mock(side_effect=[False, True])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                h, 'time', SimpleNamespace(monotonic=clock, sleep=lambda _: None)):
+            _, stop = h.run_guarded([sys.executable, '-c', 'import signal; signal.pause()'],
+                                     input='', cwd=tmp, env=os.environ, timeout=20, idle_timeout=1,
+                                     raw=Path(tmp), on_spawn=register, cancelled=cancelled)
+        self.assertEqual(stop, 'cancelled')
 
 
 class ProcIdentityTests(unittest.TestCase):
@@ -367,9 +382,12 @@ class HarnessTests(unittest.TestCase):
         self.assertNotIn('error', record)
 
     def test_harness_check_timeout_reaps_group(self):
+        from tests.phase3_fixture import CHECK_READY
         self.env['HARNESS_CHECK_TIMEOUT'] = '0.3'
-        self.harness_check("import subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); print(p.pid,flush=True); time.sleep(30)")
-        job = self.start()
+        self.harness_check("import signal,subprocess,sys; "
+                           "p=subprocess.Popen([sys.executable,'-c','import signal; signal.pause()']); "
+                           "print(p.pid,flush=True); " + CHECK_READY + "; signal.pause()")
+        job = self.start('check_timeout_after_ready')
         result = self.wait(job)
         record = result['verification'][0]
         self.assertEqual(result['reason'], 'checks_failed')
@@ -659,7 +677,7 @@ class HarnessTests(unittest.TestCase):
 
     def test_idle_timeout_partial_preserved(self):
         self.env['HARNESS_IDLE_TIMEOUT'] = '0.25'
-        job = self.start('idle')
+        job = self.start('idle_ready')
         result = self.wait(job)
         self.assertEqual(result['state'], 'awaiting_continue', result)
         self.assertEqual(result['reason'], 'idle_timeout')
@@ -1319,9 +1337,27 @@ class HarnessTests(unittest.TestCase):
     def test_killed_usage_is_partial_cumulative_not_aggregated(self):
         self.env['HARNESS_IDLE_TIMEOUT'] = '0.25'
         value = self.wait(self.start('killed_usage'))
+        self.assertEqual(value['reason'], 'idle_timeout')
         self.assertEqual(value['usage']['values'], {'input_tokens': 42})
         self.assertEqual(value['usage']['completeness'], 'partial')
         self.assertFalse(value['usage']['aggregate'])
+
+    def test_worker_exit_code_and_signal_are_execution_errors(self):
+        for scenario, code in (('exit_124', 124), ('signal_term', -signal.SIGTERM)):
+            with self.subTest(scenario=scenario):
+                job = self.start(scenario)
+                value = self.wait(job)
+                self.assertEqual((value['state'], value['reason']), ('failed', 'execution_error'))
+                self.assertEqual(self.db_run(job)['exit_code'], code)
+
+    def test_worker_eperm_is_a_permission_failure(self):
+        job = self.start('write_eperm:doc.txt')
+        value = self.wait(job)
+        self.assertEqual((value['state'], value['reason']), ('failed', 'permission_denied'))
+        self.assertEqual(self.db_run(job)['exit_code'], 1)
+        self.assertEqual(self.db_job(job)['actual_changes'], [])
+        stderr = Path(self.db_run(job)['artifact_dir']) / 'stderr.txt'
+        self.assertIn("[Errno 1] Operation not permitted: 'doc.txt'", stderr.read_text())
 
     def test_pipe_drain_no_deadlock(self):
         value = self.wait(self.start('pipes'))
