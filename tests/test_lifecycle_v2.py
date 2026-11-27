@@ -198,7 +198,8 @@ class LifecycleCommandTests(unittest.TestCase):
 
     def test_revision_epoch_rejection_replay_and_fingerprint(self):
         job = self.start('no_changes')
-        value = self.wait(job)
+        self.wait(job)
+        value = self.cli('result', job)
         args = ['close', job, '--outcome','accepted','--note','채택','--request-id','reject-once',
                 '--expect-revision', str(value['revision']-1)]
         rejected = self.cli(*args, expect=4)
@@ -207,7 +208,8 @@ class LifecycleCommandTests(unittest.TestCase):
         self.cli(*(args[:-1] + [str(value['revision'])]), expect=2)
         self.cli('close',job,'--outcome','accepted','--note','채택','--expect-epoch','2', expect=4)
         args = ['close',job,'--outcome','accepted','--note','채택','--request-id','close-once',
-                '--expect-revision',str(value['revision'])]
+                '--expect-revision',str(value['revision']),
+                '--expect-epoch',str(value['responsible']['epoch'])]
         result = self.cli(*args)
         self.assertEqual(self.cli(*args), result)
         self.assertEqual(self.cli('status','--request-id','close-once')['result'], result)
@@ -355,7 +357,7 @@ class LifecycleCommandTests(unittest.TestCase):
             value, code = h.resume_job(store, job, answer)
         self.assertEqual((code, value['state']), (0, 'queued'))
         with mock.patch.object(h,'spawn_supervisor',side_effect=OSError('launchd failure')):
-            h.recover_orphans(store)
+            h.reconcile(store)
         self.assertEqual(store.get(job)['state'], 'awaiting_continue')
         self.assertEqual(store.get(job)['reason'], 'supervisor_lost')
         self.assertTrue(Path(store.get(job)['work_dir']).exists())
@@ -546,6 +548,11 @@ class WaitPublicationTests(unittest.TestCase):
         self.assertEqual((code, result['state']), (1, 'queued'))
         self.assertEqual(result['reason'], '감독 프로세스 소실 또는 기록 불일치')
         self.sleep.assert_not_called()
+
+    def test_wait_returns_unmigrated_awaiting_resume(self):
+        self.store.get.return_value = dict(self.queued, state='awaiting_resume')
+        self.assertEqual(h._wait_job(self.store, 'job'), ({'state': 'awaiting_resume'}, 0))
+        self.launchctl.assert_not_called()
 
     def test_wait_bounds_publication_when_supervisor_never_records_identity(self):
         self.store.get.return_value = self.queued

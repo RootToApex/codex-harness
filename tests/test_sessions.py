@@ -11,6 +11,7 @@ import uuid
 from unittest import mock
 
 import harness as h
+from tests import launchctl_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -386,7 +387,7 @@ class LedgerTests(unittest.TestCase):
         ins.update(target_dir=str(target),read_scope=['doc.txt'],write_scope=['doc.txt'])
         path=self.root/'instruction.json'; h.save_json(path,ins)
         with mock.patch.dict(os.environ,HARNESS_WORKER_HOME=str(worker),HARNESS_CODEX_CMD=json.dumps([sys.executable,str(ROOT/'tests/fake_codex.py')])), \
-             mock.patch.object(h,'spawn_supervisor'), mock.patch.object(h,'recover_orphans'):
+             mock.patch.object(h,'spawn_supervisor'):
             a,_=h.start(self.store,path)
             b,_=h.start(self.store,path)
             self.assertEqual(a['job_id'],b['job_id'])

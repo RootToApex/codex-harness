@@ -8,6 +8,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 import harness as h
+from tests import launchctl_fixture
 
 mode_file = Path(sys.argv[1]) if sys.argv[1] != '-' else None
 mode = mode_file.read_text().strip() if mode_file else 'normal'

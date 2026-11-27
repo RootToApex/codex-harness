@@ -597,7 +597,9 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(job['legacy_observation'],match,jid)
                 self.assertEqual(bool(job.get('legacy_stale')),match=='stale',jid)
                 self.assertEqual(bool(job.get('legacy_suspect')),match=='mixed',jid)
-        r=subprocess.run([sys.executable,str(ROOT/'harness.py'),'reconcile','--once'],capture_output=True,text=True)
+        code = 'from tests import launchctl_fixture; import harness; raise SystemExit(harness.main())'
+        r=subprocess.run([sys.executable,'-c',code,'reconcile','--once'],
+                         cwd=ROOT,capture_output=True,text=True)
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         errors=json.loads(r.stdout)['errors']
         print('LIVE_SNAPSHOT_RECONCILE_ERRORS',json.dumps(errors,sort_keys=True))

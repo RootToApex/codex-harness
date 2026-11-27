@@ -12,6 +12,7 @@ import time
 from unittest import mock
 
 import harness as h
+from tests import launchctl_fixture  # Guard standalone runs of this module too.
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -430,11 +431,10 @@ class SecretExclusionTests(unittest.TestCase):
             self.assertFalse((work / name).exists())
             self.assertEqual(h.read_json(self.job['baseline_path'])[name], {'kind': 'forbidden'})
         self.assertEqual(h.summary(self.store, self.job)['excluded_secrets'], self.names)
-        for first in (True, False):
-            prompt = h.worker_prompt('{}', first_run=first, outputs=Path('/outputs'), excluded_secrets=self.names)
-            self.assertIn('범위에서 뺀 비밀 파일 목록(경로만)', prompt)
-            for name in self.names:
-                self.assertIn(name, prompt)
+        prompt = h.worker_prompt('{}', outputs=Path('/outputs'), excluded_secrets=self.names)
+        self.assertIn('범위에서 뺀 비밀 파일 목록(경로만)', prompt)
+        for name in self.names:
+            self.assertIn(name, prompt)
         (work / 'doc.txt').write_text('updated\n')
         bundle = self.preserve()
         self.assertEqual(bundle['violations'], [])
@@ -501,8 +501,7 @@ class SecretExclusionTests(unittest.TestCase):
             job['supervisor'] = None
             with mock.patch.object(h, 'git', return_value=mock.Mock(returncode=1)):
                 h.prepare(store, job)
-        with mock.patch.object(h, 'recover_orphans', return_value=[]), \
-             mock.patch.object(h, 'config_paths', return_value=[]), \
+        with mock.patch.object(h, 'config_paths', return_value=[]), \
              mock.patch.object(h, 'policy_fingerprint', return_value='fixture'), \
              mock.patch.object(h, 'configured_command', return_value=[sys.executable, str(ROOT / 'tests/fake_codex.py')]), \
              mock.patch.object(h, 'spawn_supervisor', side_effect=prepare):
@@ -538,8 +537,7 @@ class AbsoluteInterpreterTests(unittest.TestCase):
         path = self.base / 'instruction.json'
         h.save_json(path, self.doc)
         output = io.StringIO()
-        with mock.patch.object(h, 'recover_orphans', return_value=[]), \
-             mock.patch.object(h, 'spawn_supervisor'), contextlib.redirect_stdout(output):
+        with mock.patch.object(h, 'spawn_supervisor'), contextlib.redirect_stdout(output):
             code = h.main(['start', '--instruction', str(path), '--request-id', uuid.uuid4().hex])
         return code, json.loads(output.getvalue())
 
@@ -582,11 +580,10 @@ class AbsoluteInterpreterTests(unittest.TestCase):
     def test_prompt_and_agents_preserve_interpreter(self):
         rule = '검사 명령은 지시서에 적힌 그대로, 해석기 절대경로를 바꾸지 말고 실행하라'
         content = json.dumps(self.doc, ensure_ascii=False)
-        prompt = h.worker_prompt(content, first_run=True, outputs=Path('/outputs'))
+        prompt = h.worker_prompt(content, outputs=Path('/outputs'))
         self.assertIn(rule, prompt)
         self.assertTrue(prompt.endswith(content))
-        self.assertTrue(h.worker_prompt(content, first_run=False, outputs=Path('/outputs')).endswith(content))
-        self.assertIn('보고 v2', h.worker_prompt(content, first_run=False, outputs=Path('/outputs')))
+        self.assertIn('보고 v2', prompt)
         self.assertIn(rule, (ROOT / 'worker_home/AGENTS.md').read_text())
 
 

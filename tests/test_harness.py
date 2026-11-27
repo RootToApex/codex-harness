@@ -107,7 +107,7 @@ class HarnessTests(unittest.TestCase):
                     for ident in (store.run(job['latest_run_id']).get('process'), job.get('supervisor')):
                         try:
                             if h.same_process(ident):
-                                h.kill_recorded(ident)
+                                os.killpg(ident['pgid'], signal.SIGKILL)
                         except Exception:
                             pass
                 store.db.close()
@@ -1433,13 +1433,10 @@ class HarnessTests(unittest.TestCase):
     def test_preservation_failure_retains_workspace(self):
         job = self.start('question')
         self.wait(job)
-        with mock.patch.dict(os.environ, self.env, clear=True):
-            store = h.Store()
-            data = store.get(job)
-            Path(data['bundle_path']).write_text('{}')
-            with self.assertRaises(h.HarnessError):
-                h.cleanup(store, data)
-            store.db.close()
+        Path(self.db_job(job)['bundle_path']).write_text('{}')
+        self.cli('close', job, '--outcome', 'rejected', '--note', '시험 작업 처분')
+        status = self.cli('result', job)
+        self.assertIn('보존 지문 불일치', status['cleanup']['reason'])
         self.assertTrue((self.state / 'work' / job).is_dir())
 
     def test_scope_cannot_include_control_store(self):

@@ -124,7 +124,7 @@ class RunOutputsTests(unittest.TestCase):
             self.assertNotIn(str(previous), check_fs)
 
     def test_prompt_current_previous_and_secret_prohibition(self):
-        prompt = h.worker_prompt('{}', first_run=False, outputs=Path('/current/outputs'),
+        prompt = h.worker_prompt('{}', outputs=Path('/current/outputs'),
                                  previous_outputs=[Path('/previous/outputs')])
         self.assertIn('비밀·자격 증명·토큰을 상세 산출물에 쓰지 마라', prompt)
         self.assertIn('읽기 전용', prompt)

@@ -222,10 +222,10 @@ class ReconcileTests(unittest.TestCase):
             import time
             from unittest import mock
             import harness as h
+            from tests import launchctl_fixture
 
             r = h._reconciler
             r.RECONCILE_HARD_TIMEOUT = 0.25
-            h.coalition.launchctl = mock.Mock(side_effect=AssertionError('real launchctl forbidden'))
             h.reconcile_stage = mock.Mock(return_value=[])
             ready = threading.Event()
             def waiting_thread():

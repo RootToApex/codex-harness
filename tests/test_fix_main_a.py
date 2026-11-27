@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -55,7 +56,7 @@ class MainFixTests(unittest.TestCase):
             h.execute(self.store, self.store.get('job'))
         return self.store.get('job')
 
-    def worker(self, value=None, *, scope_violation=False, rc=0, stop=None):
+    def worker(self, value=None, *, scope_violation=False, rc=0, stop=None, extra_output='', stderr=''):
         def run(cmd, *, raw, **kwargs):
             (self.work / 'doc.txt').write_text('일꾼이 수정한 파일')
             outside = self.work / 'outside.txt'
@@ -65,8 +66,8 @@ class MainFixTests(unittest.TestCase):
                 outside.unlink(missing_ok=True)
             events = [{'type': 'thread.started', 'thread_id': 'thread'},
                       {'type': 'turn.completed', 'usage': {}}]
-            (raw / 'stdout.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
-            (raw / 'stderr.txt').write_text('')
+            (raw / 'stdout.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events) + extra_output)
+            (raw / 'stderr.txt').write_text(stderr)
             if value is not None:
                 h.save_json(raw / 'report.json', value)
             return rc, stop
@@ -201,3 +202,109 @@ class MainFixTests(unittest.TestCase):
                 final = self.execute(self.worker(value, **kwargs))
                 self.assertEqual((final['state'], final['reason']), (state, reason))
                 self.assertEqual(checks.call_count, int(should_run))
+
+    def test_execution_and_recovery_keep_their_state_and_reason(self):
+        partial = dict(report('partial'), remaining_work=[dict(id='W1', what='남은 일', criteria=['C1'])])
+        question = dict(report('blocked'), blocking_questions=[
+            dict(id='Q1', question='어느 파일인가요?', why='필수 선택', blocks=['C1'])])
+        blocked = dict(report('blocked'), blockers=[dict(id='B1', what='자료 누락', needs='자료')])
+        cases = [
+            ('completed', report(), {}, 'review_ready', 'review_ready', 'completed'),
+            ('partial', partial, {}, 'awaiting_continue', 'awaiting_continue', 'partial'),
+            ('question', question, {}, 'awaiting_input', 'awaiting_input', 'blocking_questions'),
+            ('blocked', blocked, {}, 'awaiting_continue', 'awaiting_continue', 'blockers'),
+            ('failed', report('failed'), {}, 'failed', 'failed', 'failed'),
+            ('invalid report', {}, {}, 'awaiting_continue', 'awaiting_continue', 'report_contract'),
+            ('no report', None, {}, 'awaiting_continue', 'awaiting_continue', 'report_contract'),
+            ('idle', None, {'stop': 'idle_timeout'}, 'awaiting_continue', 'awaiting_continue', 'idle_timeout'),
+            ('deadline', None, {'stop': 'total_timeout'}, 'awaiting_continue', 'awaiting_continue', 'total_timeout'),
+            ('cancelled', report(), {'stop': 'cancelled'}, 'cancelled', 'cancelled', 'cancelled'),
+            ('lost', None, {'stop': 'supervisor_lost'}, 'failed', 'awaiting_continue', 'supervisor_lost'),
+            ('usage', report(), {'rc': 1, 'stderr': '429 quota'}, 'awaiting_continue', 'awaiting_continue', 'usage_limit'),
+            ('transient', report(), {'rc': 1, 'stderr': '503 unavailable'}, 'awaiting_continue', 'awaiting_continue', 'transient_error'),
+            ('permission', report(), {'rc': 1, 'stderr': 'permission denied'}, 'failed', 'failed', 'permission_denied'),
+            ('infra', report(), {'rc': 1, 'stderr': 'DNS failure'}, 'failed', 'failed', 'infra_error'),
+            ('exit 124', report(), {'rc': 124}, 'failed', 'failed', 'execution_error'),
+            ('jsonl', report(), {'extra_output': 'not JSON\n'}, 'failed', 'failed', 'jsonl_format_error'),
+            ('scope', report(), {'scope_violation': True}, 'failed', 'failed', 'scope_violation'),
+        ]
+        for name, value, worker_args, execute_state, recovery_state, reason in cases:
+            recovery_reason = reason
+            if name == 'no report':
+                recovery_reason = 'supervisor_lost'
+            self.assert_execution_and_recovery(name, value, worker_args,
+                                               (execute_state, reason), (recovery_state, recovery_reason))
+
+        for name, bad_evidence, reason in (
+                ('incomplete turn', '', 'missing_completion_evidence'),
+                ('different thread', '{"type":"thread.started","thread_id":"other"}\n', 'thread_mismatch')):
+            self.assert_execution_and_recovery(name, report(), {}, ('failed', reason), ('failed', reason),
+                                               stdout='{"type":"thread.started","thread_id":"thread"}\n' + bad_evidence)
+
+        self.set_checks()
+        self.assert_execution_and_recovery('no check result', report(), {},
+                                           ('review_ready', 'completed'), ('awaiting_continue', 'checks_failed'))
+        failed = [dict(id='verify', actor='harness', passed=False)]
+        self.assert_execution_and_recovery('failed required check', report(), {},
+                                           ('awaiting_continue', 'checks_failed'),
+                                           ('awaiting_continue', 'checks_failed'), checks=failed)
+        stale = [dict(id='verify', actor='harness', passed=True, change_hash='old')]
+        self.assert_execution_and_recovery('stale check result', report(), {},
+                                           ('review_ready', 'completed'),
+                                           ('awaiting_continue', 'checks_failed'), checks=stale)
+        fingerprint = self.store.get('job')['change_hash']
+        matching = [dict(id='verify', actor='harness', passed=True, change_hash=fingerprint)]
+        self.assert_execution_and_recovery('current check result', report(), {},
+                                           ('review_ready', 'completed'), ('review_ready', 'completed'),
+                                           checks=matching)
+
+    def test_cancel_readers_keep_legacy_triggers_and_final_reason(self):
+        cases = [
+            ({}, False, 'review_ready', 'completed'),
+            ({'cancel_requested': '중단'}, False, 'cancelled', 'cancelled'),
+            ({'cancel_requested': '중단', 'cancel_reason': None}, False, 'cancelled', None),
+            ({'cancel_reason': '중단'}, True, 'cancelled', 'cancelled'),
+            ({'cancel_requested': '표시', 'cancel_reason': '운영자 중단'}, True, 'cancelled', '운영자 중단'),
+        ]
+        for fields, stop_worker, state, reason in cases:
+            with self.subTest(fields=fields):
+                self.job = self.store.get('job')
+                with self.store.transaction():
+                    h.enqueue(self.store, self.job, self.input)
+                    for key in ('cancel_requested', 'cancel_reason'):
+                        self.job.pop(key, None)
+                    self.job.update(fields)
+                    self.store.put(self.job)
+
+                def worker(cmd, *, cancelled, **kwargs):
+                    self.assertEqual(cancelled(), stop_worker)
+                    return self.worker(report())(cmd, **kwargs)
+
+                final = self.execute(worker)
+                self.assertEqual((final['state'], final['reason']), (state, reason))
+
+    def assert_execution_and_recovery(self, name, value, worker_args, execute_expected, recovery_expected,
+                                      *, stdout=None, checks=()):
+        def worker(cmd, *, raw, **kwargs):
+            result = self.worker(value, **worker_args)(cmd, raw=raw, **kwargs)
+            if stdout is not None:
+                (raw / 'stdout.jsonl').write_text(stdout)
+            return result
+
+        for recovery, expected in ((False, execute_expected), (True, recovery_expected)):
+            with self.subTest(case=name, recovery=recovery):
+                self.job = self.store.patch('job', thread_id='thread')
+                with self.store.transaction():
+                    h.enqueue(self.store, self.job, self.input)
+                with mock.patch.object(h, 'run_harness_checks', return_value=list(checks)):
+                    if recovery:
+                        h.materialize_raw(self.store, self.job)
+                        run = self.store.run(self.job['latest_run_id'])
+                        rc, stop = worker(None, raw=Path(run['artifact_dir']))
+                        self.store.patch_run(run['run_id'], exit_code=rc, stop_reason=stop)
+                        self.store.patch('job', state='running', verification=list(checks))
+                        h.reconcile_running(self.store, 'job', time.monotonic() + 4)
+                        final = self.store.get('job')
+                    else:
+                        final = self.execute(worker)
+                self.assertEqual((final['state'], final['reason']), expected)

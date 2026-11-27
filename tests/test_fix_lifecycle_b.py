@@ -198,6 +198,64 @@ class FixLifecycleTests(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
         self.assertEqual(Path(file['source']).parent, held)
 
+    def test_stage_six_alarm_during_staging_retries_same_apply_attempt(self):
+        from tests import launchctl_fixture
+        from tests.test_apply_v2 import entry
+
+        temp = tempfile.TemporaryDirectory(prefix='apply-alarm-')
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        target = base / 'target'
+        target.mkdir()
+        original = target / 'a'
+        original.write_text('before')
+        original.chmod(0o644)
+        env = mock.patch.dict(os.environ, HARNESS_STATE_DIR=str(base / 'state'))
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = h.Store()
+        self.addCleanup(self.store.db.close)
+        bundle = dict(job_id='job', violations=[], entries=[
+            dict(path='a', before=entry('before'), after=entry('after'))])
+        bundle_path = base / 'bundle.json'
+        h.save_json(bundle_path, bundle)
+        fingerprint = h.digest(h.canonical(bundle))
+        self.job(target_dir=str(target), target_identity=h.directory_identity(target),
+                 instruction={'checks': [], 'write_scope': ['.']}, bundle_path=str(bundle_path),
+                 change_hash=fingerprint, reviewed_hash=fingerprint,
+                 preservation={'ok': True}, scope_check={'ok': True})
+
+        def stop_after_journal(event, *_):
+            if event == 'journaled':
+                raise SystemExit
+
+        request = 'interrupted-apply'
+        with mock.patch.object(h.apply_v2, 'checkpoint', side_effect=stop_after_journal), self.assertRaises(SystemExit):
+            h.apply_job(self.store, 'job', fingerprint, None, request_id=request)
+        attempt = h.request_status(self.store, request)['attempt_id']
+        write_source = h.apply_v2.write_source
+
+        def interrupt(path, value):
+            write_source(path, value)
+            signal.raise_signal(signal.SIGALRM)
+
+        with mock.patch.object(lc, 'alive', return_value=False):
+            with mock.patch.object(h.apply_v2, 'write_source', side_effect=interrupt):
+                h.reconcile(self.store)
+            failure = self.store.db.execute(
+                'SELECT error FROM reconcile_failures WHERE stage=6 AND item=?', ('job',)).fetchone()
+            self.assertEqual(failure, ('정리기 시간 상한',))
+            self.assertEqual(h.request_status(self.store, request)['status'], 'recovering')
+            self.assertEqual(original.read_text(), 'before')
+            self.assertEqual(list(target.glob('.harness-apply-*')), [])
+            h.reconcile(self.store)
+
+        result = h.request_status(self.store, request)
+        self.assertEqual(result['status'], 'finished')
+        self.assertEqual(result['result']['apply_result']['attempt'], attempt)
+        self.assertEqual(self.store.get('job')['state'], 'applied')
+        self.assertEqual(original.read_text(), 'after')
+
     def test_dispatch_lock_contention_does_not_mark_queue_failures(self):
         self.job('first', 'queued')
         self.job('second', 'queued')

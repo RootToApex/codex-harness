@@ -8,6 +8,7 @@ import time
 import unittest
 from unittest import mock
 import harness as h
+from tests import launchctl_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -144,8 +145,7 @@ class RunTemporaryTests(unittest.TestCase):
                     with mock.patch.object(h, 'policy_fingerprint', return_value='policy'), \
                          mock.patch.object(h, 'prepare'), mock.patch.object(h, 'preserve', return_value=[]), \
                          mock.patch.object(h, 'validate_schema'), mock.patch.object(h, 'run_guarded', side_effect=guarded), \
-                         mock.patch.object(h, 'run_harness_checks', return_value=[]), \
-                         mock.patch.object(h, 'cleanup', side_effect=lambda s, j: s.patch(j['job_id'], cleanup={'ok': True})):
+                         mock.patch.object(h, 'run_harness_checks', return_value=[]):
                         h.execute(store, dict(self.job))
                     h.reconcile(store)
                     record = self.run['temporary_dirs'][0]
@@ -160,9 +160,9 @@ class RunTemporaryTests(unittest.TestCase):
         self.job['state'] = 'running'
         self.job['supervisor'] = h.proc_identity(os.getpid())
         store.put(self.job)
-        h.recover_orphans(store)
+        h.reconcile(store)
         self.assertTrue(tmp.exists())
         self.job['state'] = 'awaiting_continue'
         store.put(self.job)
-        h.recover_orphans(store)
+        h.reconcile(store)
         self.assertFalse(tmp.exists())

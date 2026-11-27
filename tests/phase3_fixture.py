@@ -8,6 +8,8 @@ import subprocess
 import sys
 from unittest import mock
 
+from tests import launchctl_fixture  # Install the process guard in fixture subprocesses too.
+
 ROOT=Path(__file__).resolve().parents[1]
 
 
