@@ -1,0 +1,646 @@
+"""Bounded, restartable reconciliation. Called only by harness.reconcile."""
+import contextlib
+import faulthandler
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import stat
+import time
+import uuid
+import retention
+
+# harness binds the functions below after its definitions; avoid a second __main__.
+h = None
+_deadline = None
+_watchdog_active = False
+# Preserve the 50-second cooperative budget, with room to commit and close
+# before the next 60-second launchd interval.
+RECONCILE_HARD_TIMEOUT = 55
+
+
+@contextlib.contextmanager
+def reconcile_watchdog(root):
+    """A native watchdog can dump and exit even when the main thread holds the GIL."""
+    global _watchdog_active
+    if _watchdog_active:
+        # The CLI covers Store initialization/close too; do not reset its timer.
+        yield
+        return
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    with (root/'reconcile-timeout.log').open('a') as trace:
+        faulthandler.dump_traceback_later(RECONCILE_HARD_TIMEOUT, file=trace, exit=True)
+        _watchdog_active = True
+        try:
+            yield
+        finally:
+            # Cancel before closing the fd retained by the native watchdog.
+            faulthandler.cancel_dump_traceback_later()
+            _watchdog_active = False
+
+
+class ReconcileBudget(Exception):
+    pass
+
+
+def command_timeout(limit=4):
+    if _deadline is None:
+        return limit
+    left = _deadline - time.monotonic()
+    if left <= 0:
+        raise ReconcileBudget('단계 시간 몫 소진')
+    return min(left, limit, 4)
+
+
+@contextlib.contextmanager
+def reconcile_budget(deadline):
+    global _deadline
+    old = _deadline
+    _deadline = deadline
+    previous = h.lc.probe_deadline
+    h.lc.probe_deadline = deadline
+    try:
+        yield
+    finally:
+        _deadline = old
+        h.lc.probe_deadline = previous
+
+
+def plan_resource(store, job, run_id, kind, identity=None, *, details=None, resource_id=None):
+    rid = resource_id or uuid.uuid4().hex
+    with store.transaction():
+        store.db.execute('INSERT INTO resources(id,job_id,kind,identity,owner_run,state,details) VALUES(?,?,?,?,?,?,?)',
+                         (rid, job['job_id'], kind, json.dumps(identity) if identity else None,
+                          run_id, 'planned', json.dumps(details or {})))
+    return rid
+
+
+def resource(store, rid):
+    row = store.db.execute('SELECT id,job_id,kind,identity,owner_run,state,error,next_action,details FROM resources WHERE id=?', (rid,)).fetchone()
+    result = dict(zip(('id','job_id','kind','identity','owner_run','state','error','next_action','details'), row))
+    try:
+        result['identity'] = json.loads(result['identity']) if result['identity'] else None
+    except ValueError:
+        result['identity'] = {'path': result['identity']}  # pre-phase-3 workspace
+    result['details'] = json.loads(result['details'])
+    return result
+
+
+def activate_resource(store, rid, identity):
+    if not identity:
+        raise h.HarnessError('자원 식별 실패')
+    with store.transaction():
+        store.db.execute("UPDATE resources SET identity=?,state='live',error=NULL WHERE id=?",
+                         (json.dumps(identity), rid))
+
+
+def resource_state(store, rid, state, next_action=None):
+    with store.transaction():
+        store.db.execute('UPDATE resources SET state=?,error=NULL,next_action=? WHERE id=?', (state,next_action,rid))
+        row = store.db.execute('SELECT job_id FROM resources WHERE id=?',(rid,)).fetchone()
+        if row and state in ('released','retained_for_resume'):
+            remaining = store.db.execute("SELECT 1 FROM resources WHERE job_id=? AND state NOT IN ('released','retained_for_resume')",row).fetchone()
+            job = store.get(row[0])
+            if not remaining and job['state'] not in ('queued','running'):
+                status={'ok':True,'retained':job['state'] in h.RESUMABLE}
+                if job.get('cleanup') != status:
+                    store.patch(row[0],cleanup=status)
+
+
+def resource_status(store, job):
+    items = [resource(store, r[0]) for r in store.db.execute('SELECT id FROM resources WHERE job_id=?', (job['job_id'],))]
+    for item in items:
+        if item['state'] == 'retained_for_resume':
+            item.update(reason='재개용 작업 폴더', release_when='처분되면 삭제')
+            if not job.get('remote_managed'):
+                item['responsible'] = job['responsible']
+    return items
+
+
+def cleanup_status(store, job):
+    failures = store.db.execute('SELECT item,error FROM reconcile_failures WHERE failures>=3').fetchall()
+    ids = {r[0] for r in store.db.execute('SELECT id FROM resources WHERE job_id=?', (job['job_id'],))}
+    errors = [e for i,e in failures if i in (job['job_id'], 'baseline:'+job['job_id']) or i in ids]
+    if errors:
+        return dict(ok=False, reason='정리 실패: ' + '; '.join(errors), retained=bool(job.get('work_dir')))
+    return job.get('cleanup')
+
+
+def wake_reconciler(store=None):
+    try:
+        h.coalition.launchctl('kickstart', 'gui/%d/com.codex-harness.reconcile' % os.getuid(), timeout=1)
+    except (OSError, h.subprocess.SubprocessError):
+        pass  # Periodic launchd run retries; waking is best effort.
+
+
+def materialize_raw(store, job):
+    # Paths were committed at admission; crashes here leave permanent evidence.
+    run = store.run(job['latest_run_id'])
+    raw = Path(run['artifact_dir'])
+    raw.mkdir(parents=True, exist_ok=True)
+    if job.get('instruction_path'):
+        h.save_json(Path(job['instruction_path']), job['instruction'])
+    if 'pending_input' in run:
+        h.atomic_bytes(Path(run['input_path']), h.base64.b64decode(run['pending_input']))
+
+
+def supervisor_failed(store, job, error):
+    with store.transaction():
+        current = store.get(job['job_id'])
+        if current['latest_run_id'] != job['latest_run_id'] or current['state'] != 'queued':
+            return
+        state = 'awaiting_continue' if h.resumable(current) else 'failed'
+        current.update(state=state, reason='supervisor_lost', supervisor_error=error,
+                       cleanup={'ok':False, 'pending':True, 'retained':state=='awaiting_continue', 'reason':'정리 대기'})
+        store.put(current)
+        store.patch_run(job['latest_run_id'], ended=time.time(), stop_reason='supervisor_lost')
+        store.db.execute("UPDATE resources SET state=? WHERE job_id=? AND kind='workspace'",
+                         ('retained_for_resume' if state=='awaiting_continue' else 'live', job['job_id']))
+
+
+def reconcile_items(store, stage, items, attempt, deadline):
+    items = sorted(set(items))
+    old = store.db.execute('SELECT item FROM reconcile_cursor WHERE stage=?', (stage,)).fetchone()
+    cursor = old[0] if old else ''
+    items = [i for i in items if i > cursor] + [i for i in items if i <= cursor]
+    done = []
+    for item in items:
+        if time.monotonic() >= deadline:
+            break
+        # Record the attempt before potentially blocking work. A killed collector
+        # still advances and counts that interrupted attempt as a failure.
+        with store.transaction():
+            store.db.execute('INSERT OR REPLACE INTO reconcile_cursor(stage,item) VALUES(?,?)', (stage,item))
+            store.db.execute('''INSERT INTO reconcile_failures(stage,item,failures,error) VALUES(?,?,1,?)
+                ON CONFLICT(stage,item) DO UPDATE SET failures=failures+1,error=excluded.error''',
+                (stage,item,'정리 시도 중단'))
+        try:
+            with reconcile_budget(deadline):
+                attempt(item, deadline)
+        except Exception as exc:
+            # The alarm has fired; leave time for the failure/cursor commit.
+            h.signal.setitimer(h.signal.ITIMER_REAL, 0)
+            with store.transaction():
+                store.db.execute('UPDATE reconcile_failures SET error=? WHERE stage=? AND item=?', (str(exc) or type(exc).__name__,stage,item))
+                if store.db.execute('SELECT 1 FROM resources WHERE id=?', (item,)).fetchone():
+                    store.db.execute("UPDATE resources SET state=CASE WHEN state='planned' OR (SELECT failures FROM reconcile_failures WHERE stage=? AND item=?)<3 THEN state ELSE 'error' END,error=? WHERE id=?", (stage,item,str(exc),item))
+                job_id = item if store.db.execute('SELECT 1 FROM jobs WHERE job_id=?',(item,)).fetchone() else None
+                if item.startswith('baseline:'):
+                    job_id = item[len('baseline:'):]
+                if not job_id:
+                    row = store.db.execute('SELECT job_id FROM resources WHERE id=?',(item,)).fetchone()
+                    job_id = row[0] if row else None
+                if job_id:
+                    job = store.get(job_id)
+                    status = cleanup_status(store,job)
+                    if status and '정리 실패' in status.get('reason',''):
+                        store.patch(job_id,cleanup=status)
+            if isinstance(exc, ReconcileBudget):
+                break
+            if getattr(store,'reconciling',False) and deadline > time.monotonic():
+                signal.setitimer(signal.ITIMER_REAL,deadline-time.monotonic())
+        else:
+            with store.transaction():
+                store.db.execute('DELETE FROM reconcile_failures WHERE stage=? AND item=?',(stage,item))
+                if item.startswith('baseline:'):
+                    job = store.get(item[len('baseline:'):])
+                    if (job.get('baseline_pruned') and
+                            (job.get('cleanup') or {}).get('reason','').startswith('정리 실패: ')):
+                        store.patch(job['job_id'],cleanup=dict(ok=True,retained=False))
+            done.append(item)
+    return done
+
+
+def remove_tree_incremental(path, deadline):
+    """Depth-first unlink with pinned dir fds; interruption leaves less work."""
+    path = Path(path)
+    if time.monotonic() >= deadline:
+        raise ReconcileBudget('폴더 삭제 시간 몫 소진')
+    if not path.exists() and not path.is_symlink():
+        return
+    def empty(fd):
+        for name in os.listdir(fd):
+            if time.monotonic() >= deadline:
+                raise ReconcileBudget('폴더 삭제 시간 몫 소진')
+            try:
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(entry.st_mode):
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        observed=os.fstat(child)
+                        if (observed.st_dev,observed.st_ino)!=(entry.st_dev,entry.st_ino):
+                            raise OSError('삭제 중 폴더 교체')
+                        empty(child)
+                    finally:
+                        os.close(child)
+                    os.rmdir(name,dir_fd=fd)
+                else:
+                    os.unlink(name,dir_fd=fd)
+            except FileNotFoundError:
+                pass
+    parent = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            before=os.fstat(fd)
+            empty(fd)
+            after=os.stat(path.name,dir_fd=parent,follow_symlinks=False)
+            if (before.st_dev,before.st_ino)!=(after.st_dev,after.st_ino):
+                raise OSError('삭제 중 루트 교체')
+        finally:
+            os.close(fd)
+        os.rmdir(path.name,dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def folder_identity(path):
+    path = Path(path)
+    if path.is_symlink():
+        raise OSError('자원 폴더 링크 거부')
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError('자원 폴더 형식 불일치')
+    return dict(path=str(path), device=info.st_dev, inode=info.st_ino)
+
+
+def evidence_first(store, res):
+    """Copy only output/receipts, verify content before any resource deletion."""
+    source = Path(res['identity']['path'])
+    raw = Path(store.run(res['owner_run'])['artifact_dir'])
+    pairs=[]
+    if source.exists():
+        if res['kind']=='check_copy':
+            receipt_root=source/'.harness-tmp'
+            if receipt_root.is_dir() and not receipt_root.is_symlink():
+                for f in receipt_root.iterdir():
+                    if f.is_file() and not f.is_symlink():
+                        pairs.append((f,raw/('receipt-'+res['id']+'-'+f.name)))
+        else:
+            for f in source.iterdir():
+                if f.name.endswith(('.stdout','.stderr')) and f.is_file() and not f.is_symlink():
+                    pairs.append((f,raw/f.name))
+    for src,dest in pairs:
+        command_timeout()
+        expected=h.digest(src.read_bytes())
+        if not dest.exists() or h.digest(dest.read_bytes())!=expected:
+            h.shutil.copyfile(src,dest)
+        if h.digest(dest.read_bytes())!=expected:
+            raise OSError('검사 출력 보존 지문 불일치')
+    manifest = raw / ('evidence-'+res['id']+'.json')
+    h.save_json(manifest,{dst.name:h.digest(dst.read_bytes()) for _,dst in pairs})
+
+
+def run_finished(store, res):
+    job=store.get(res['job_id'])
+    return job['latest_run_id']!=res['owner_run'] or job['state'] not in ('queued','running')
+
+
+def reconcile_planned(store, rid, deadline):
+    res=resource(store,rid)
+    if res['state']!='planned':
+        return
+    ident=res['identity'] or {}
+    if res['kind'] in ('temporary','workspace','check_copy'):
+        path=Path(ident['path'])
+        if path.exists() or path.is_symlink():
+            activate_resource(store,rid,folder_identity(path))
+        elif run_finished(store,res):
+            resource_state(store,rid,'released')
+        return
+    if res['kind']=='worktree':
+        activate_resource(store,rid,ident)
+        return
+    if res['kind']=='coalition':
+        job=store.get(res['job_id'])
+        if run_finished(store,res):
+            reap_run(store,res['owner_run'],deadline)
+        elif h.same_process(job.get('supervisor')):
+            activate_resource(store,rid,h.coalition.identity(job['supervisor']['pid'],ident['label']))
+        return
+    # Exact argv tokens identify a supervisor/watchdog lost after Popen.
+    result=h.subprocess.run(['/bin/ps','-axo','pid=,ppid=,command='],capture_output=True,text=True,timeout=command_timeout())
+    if result.returncode:
+        raise OSError('ps 자원 대조 실패')
+    watcher_id=res['details'].get('watcher')
+    watcher=resource(store,watcher_id) if watcher_id else None
+    parent_pid=(watcher['identity'] or {}).get('pid') if watcher else None
+    for line in result.stdout.splitlines():
+        fields=line.strip().split(None,2)
+        if len(fields)!=3: continue
+        try: argv=shlex.split(fields[2])
+        except ValueError: continue
+        match=(res['job_id'] in argv and res['owner_run'] in argv and
+               (rid in argv or (res['kind']=='supervisor' and '_supervise' in argv)))
+        if not match and parent_pid and int(fields[1])==parent_pid:
+            run=store.run(res['owner_run'])
+            record=run.get('coalition')
+            match=bool(record and h.coalition.current(record) and h.coalition.coalition_id(int(fields[0]))==record['coalition'])
+        if match:
+            activate_resource(store,rid,h.proc_identity(int(fields[0])))
+            return
+    if run_finished(store,res):
+        resource_state(store,rid,'released')
+
+
+def _coalitions(store, run_id):
+    return [resource(store,r[0]) for r in store.db.execute("SELECT id FROM resources WHERE owner_run=? AND kind='coalition' AND state!='released'",(run_id,))]
+
+
+def reap_run(store, run_id, deadline):
+    cache = getattr(store,'reaped_cycle',{}) if getattr(store,'reconciling',False) else {}
+    if run_id in cache:
+        return cache[run_id]
+    pending=False
+    for res in _coalitions(store,run_id):
+        ident=res['identity'] or {}
+        if 'coalition' not in ident:
+            # A planned record has no kernel ID yet. Recover from exact launchd PID.
+            pid=h.launched_pid(ident['label'])
+            if pid:
+                ident=h.coalition.identity(pid,ident['label'])
+                activate_resource(store,res['id'],ident)
+            else:
+                result=h.coalition.launchctl('remove',ident['label'],timeout=command_timeout())
+                if result.returncode not in (0,3,113):
+                    raise OSError('launchctl remove: '+result.stderr)
+                resource_state(store,res['id'],'released')
+                continue
+        phase=res['next_action'] or 'term'
+        done=h.coalition.reap(ident,phase,timeout=command_timeout())
+        resource_state(store,res['id'],'released' if done else 'live',None if done else 'kill')
+        pending |= not done
+    cache[run_id] = not pending
+    return not pending
+
+
+def reconcile_running(store, job_id, deadline):
+    job=store.get(job_id)
+    if job['state']!='running' or h.same_process(job.get('supervisor')):
+        return
+    if not reap_run(store,job['latest_run_id'],deadline):
+        return
+    run=store.run(job['latest_run_id'])
+    for res in resource_status(store,job):
+        if res['owner_run']==run['run_id'] and res['kind'] in ('temporary','check_copy') and res['identity'] and 'inode' in res['identity']:
+            evidence_first(store,res)
+    raw=Path(run['artifact_dir'])
+    stdout=(raw/'stdout.jsonl').read_text(errors='replace') if (raw/'stdout.jsonl').exists() else ''
+    parsed=h._parse_result(stdout)
+    mismatch=(run.get('sequence',1)>1 and parsed['thread_id'] and parsed['thread_id']!=job.get('thread_id'))
+    old_thread=job.get('thread_id')
+    h.recover_run_record(store,job,run,'supervisor_lost')
+    if mismatch:
+        store.patch(job_id,thread_id=old_thread)
+    if 'outputs' not in run and h.run_outputs(run).exists():
+        run=store.patch_run(run['run_id'],outputs=h.collect_outputs(run))
+    violations=h.preserve(store,store.get(job_id),run)
+    job=store.get(job_id)
+    report=None; errors=[]
+    try:
+        report=h.read_json(raw/'report.json')
+        h.validate_schema(report,h.read_json(h.ROOT/'schemas/report.schema.json'))
+        errors=h.validate_report_semantics(report,job['instruction']['acceptance_criteria'])
+    except (OSError,ValueError,h.HarnessError) as exc:
+        errors=[str(exc)]
+    errors.extend(run.get('outputs',{}).get('violations',[]))
+    stop='thread_mismatch' if mismatch else run.get('stop_reason')
+    # No report and no other observed fault: supervisor loss is recoverable only
+    # with the same checkpoint/thread/workspace conditions as ordinary execution.
+    if not (raw/'report.json').exists() and not stop and not parsed['errors'] and run.get('exit_code') in (None,0):
+        reason='supervisor_lost'
+    else:
+        stderr=(raw/'stderr.txt').read_text(errors='replace') if (raw/'stderr.txt').exists() else ''
+        reason=h.execution_reason(parsed,run.get('exit_code') if run.get('exit_code') is not None else 0,
+                                  stop,errors,report,stderr)
+    state=('cancelled' if reason=='cancelled' else
+           'review_ready' if reason=='completed' else
+           'awaiting_input' if reason=='blocking_questions' else
+           'awaiting_continue' if reason in {'supervisor_lost','partial','blockers','report_contract',
+               'idle_timeout','total_timeout','usage_limit','transient_error'} else 'failed')
+    if state=='review_ready':
+        verification=job.get('verification',[])
+        passed={v['id'] for v in verification if v.get('passed') and v.get('change_hash')==job.get('change_hash')}
+        if any(c['required'] and c['actor']=='harness' and c['id'] not in passed for c in job['instruction']['checks']):
+            state,reason='awaiting_continue','checks_failed'
+    store.patch(job_id,summary=(report.get('summary','')[:600] if isinstance(report,dict) else ''),
+                blocking_questions=(report.get('blocking_questions',[]) if isinstance(report,dict) else []),
+                report_errors=errors)
+    if violations:
+        state,reason='failed','scope_violation'
+    h.finish(store,job_id,state,reason,run['run_id'])
+
+
+def reconcile_queued(store, job_id, deadline):
+    with h.file_lock(store.root/'dispatch.lock',blocking=False) as locked:
+        if not locked:
+            raise ReconcileBudget('접수 중; 다음 주기')
+        job=store.get(job_id)
+        if job['state']!='queued' or h.same_process(job.get('supervisor')):
+            return
+        if h.launched_pid(h.supervisor_label(job)):
+            return  # submit succeeded but self-publication has not finished
+        # A former queued supervisor may have left descendants as it died.
+        if not reap_run(store,job['latest_run_id'],deadline):
+            return
+        try:
+            h.spawn_supervisor(store,job)
+        except (OSError,h.HarnessError,h.subprocess.SubprocessError) as exc:
+            supervisor_failed(store,job,str(exc))
+
+
+def reconcile_resource(store, rid, deadline):
+    res=resource(store,rid)
+    if res['state']=='released' or not run_finished(store,res):
+        return
+    job=store.get(res['job_id'])
+    ident=res['identity'] or {}
+    if res['kind'] in ('workspace','worktree') and job['state'] in h.RESUMABLE and h.resumable(job):
+        resource_state(store,rid,'retained_for_resume')
+        return
+    if not reap_run(store,res['owner_run'],deadline):
+        return
+    if res['kind']=='coalition':
+        return
+    if res['kind'] in ('supervisor','watcher','worker','check','diagnostic'):
+        boot_records=[resource(store,r[0]) for r in store.db.execute("SELECT id FROM resources WHERE owner_run=? AND kind='coalition'",(res['owner_run'],))]
+        if any(r['identity'] and 'boot' in r['identity'] and not h.coalition.current(r['identity']) for r in boot_records):
+            resource_state(store,rid,'released')
+            return
+        if ident.get('pid') and h.same_process(ident):
+            # Old records without a coalition: signal only the exact process.
+            os.kill(ident['pid'], signal.SIGKILL if res['next_action']=='kill' else signal.SIGTERM)
+            resource_state(store,rid,'live','kill')
+            return
+        resource_state(store,rid,'released')
+        return
+    if res['kind']=='worktree':
+        if Path(ident['path']).exists():
+            verify_workspace_evidence(job)
+        release_worktree(job,ident)
+    else:
+        path=Path(ident['path'])
+        if path.exists() or path.is_symlink():
+            actual=folder_identity(path)
+            if any(ident.get(k)!=actual[k] for k in ('device','inode')):
+                raise OSError('자원 폴더 식별 불일치')
+            if res['kind']=='workspace':
+                verify_workspace_evidence(job)
+                # worktree registration is independent of folder existence.
+                release_worktree(job,dict(path=job['work_dir'],git_root=job.get('git_root')))
+            elif res['kind']=='temporary':
+                # Copy receipts before deleting the parent containing a check copy.
+                children=[resource(store,r[0]) for r in store.db.execute("SELECT id FROM resources WHERE owner_run=? AND kind='check_copy' AND state!='released'",(res['owner_run'],))]
+                for child in children:
+                    if child['details'].get('parent')==str(path):
+                        reconcile_resource(store,child['id'],deadline)
+                evidence_first(store,res)
+            elif res['kind']=='check_copy':
+                evidence_first(store,res)
+            remove_tree_incremental(path,deadline)
+        elif res['kind']=='workspace':
+            release_worktree(job,dict(path=job['work_dir'],git_root=job.get('git_root')))
+    resource_state(store,rid,'released')
+    remaining=store.db.execute("SELECT 1 FROM resources WHERE job_id=? AND state NOT IN ('released','retained_for_resume')",(job['job_id'],)).fetchone()
+    if not remaining:
+        status={'ok':True,'retained':job['state'] in h.RESUMABLE}
+        if job.get('cleanup') != status:
+            store.patch(job['job_id'],cleanup=status)
+
+
+def verify_workspace_evidence(job):
+    if not job.get('preservation',{}).get('ok'):
+        raise OSError('보존 미완료; 작업 폴더 유지')
+    raw=Path(job['bundle_path']).parent
+    if h.digest(h.canonical(h.read_json(Path(job['bundle_path']))))!=job['change_hash']:
+        raise OSError('보존 지문 불일치')
+    try:
+        h.verify_manifest(raw)
+    except h.HarnessError as exc:
+        raise OSError(str(exc)) from exc
+
+
+def release_worktree(job, ident):
+    root=ident.get('git_root') or job.get('git_root')
+    if not root:
+        return
+    path=ident['path']
+    result=h.git(Path(root),'worktree','list','--porcelain','-z')
+    registered=[v[len(b'worktree '):].decode() for v in result.stdout.split(b'\0') if v.startswith(b'worktree ')]
+    if path in registered:
+        # Explicit path removes only this job's registration; never global prune.
+        h.git(Path(root),'worktree','remove','--force','--force',path)
+
+
+def registered_runs(store):
+    result=h.coalition.launchctl('list',timeout=command_timeout())
+    if result.returncode:
+        raise OSError('launchctl list: '+result.stderr)
+    labels={fields[2] for fields in (line.split() for line in result.stdout.splitlines()) if len(fields)==3}
+    # Only this state's exact job/run pairs are ours, including released resources.
+    found={}
+    for run_id,job_id in store.db.execute('SELECT run_id,job_id FROM runs'):
+        label='harness.'+job_id+'.'+run_id
+        if label in labels:
+            found[label]=(job_id,run_id)
+    return found
+
+
+def reconcile_registration(store, label, owner):
+    job_id,run_id=owner
+    job=store.get(job_id)
+    if job.get('remote_managed') or (job['latest_run_id']==run_id and job['state'] in ('queued','running')):
+        return
+    # finish publishes execution evidence after the state transition. Let that
+    # exact supervisor finish before removing its launchd registration.
+    if h.same_process(store.run(run_id).get('supervisor')):
+        return
+    result=h.coalition.launchctl('remove',label,timeout=command_timeout())
+    if result.returncode not in (0,3,113) and 'Could not find' not in result.stderr:
+        raise OSError('launchctl remove: '+result.stderr)
+
+
+def reconcile_stage(store, stage, deadline):
+    if stage == 4:
+        retention.check_deadline(deadline)
+    if stage in (1,2):
+        state='running' if stage==1 else 'queued'
+        items=[r[0] for r in store.db.execute('SELECT job_id FROM jobs WHERE state=?',(state,))]
+        fn=reconcile_running if stage==1 else reconcile_queued
+        return reconcile_items(store,stage,items,lambda key,end:fn(store,key,end),deadline)
+    if stage in (3,4):
+        query="state='planned'" if stage==3 else "state IN ('live','error','retained_for_resume')"
+        items=[r[0] for r in store.db.execute('SELECT id FROM resources WHERE '+query)]
+        fn=reconcile_planned if stage==3 else reconcile_resource
+        if stage==4:
+            baselines=retention.candidates(store,deadline)
+            registrations=registered_runs(store)
+            items+=list(registrations)
+            items+=baselines
+            def attempt(key,end):
+                if key.startswith('baseline:'):
+                    result=retention.prune_baseline(store,key[len('baseline:'):],end)
+                    if result['status']=='error':
+                        raise h.HarnessError(result['reason'])
+                elif key in registrations:
+                    reconcile_registration(store,key,registrations[key])
+                else:
+                    fn(store,key,end)
+            return reconcile_items(store,stage,items,attempt,deadline)
+        return reconcile_items(store,stage,items,lambda key,end:fn(store,key,end),deadline)
+    if stage==5:
+        items=[j['job_id'] for j in store.jobs() if j['state'] not in h.TERMINAL and not j.get('remote_managed')]
+        items += [j['job_id'] for j in h.remote.ledger_jobs(store.db) if j['state'] not in h.TERMINAL]
+        return reconcile_items(store,stage,items,lambda key,end:h.lc.reconcile(store,job_id=key,publish=False),deadline)
+    if stage==6:
+        items=[r[0] for r in store.db.execute("SELECT DISTINCT job_id FROM apply_attempts WHERE stage!='finished'")]
+        return reconcile_items(store,stage,items,lambda key,end:h.apply_v2.reconcile_job(store,key),deadline)
+    if stage==7:
+        sessions={r[0] for r in store.db.execute('SELECT session_id FROM instances')}
+        for job in store.jobs() + h.remote.ledger_jobs(store.db):
+            sessions.update(s for s in [job.get('created_by'),job.get('responsible',{}).get('id'),*job.get('previous_sessions',[])] if s)
+        return reconcile_items(store,stage,sessions,lambda key,end:h.lc.write_snapshots(store.root,session=key),deadline)
+    return h.remote.reconcile(store,deadline)
+
+
+def reconcile(store):
+    with reconcile_watchdog(store.root):
+        return _reconcile(store)
+
+
+def _reconcile(store):
+    with h.file_lock(store.root/'reconcile.lock',blocking=False) as locked:
+        if not locked:
+            return {'busy':True,'visited':[]}
+        old_handler=signal.getsignal(signal.SIGALRM)
+        def timeout(*_): raise ReconcileBudget('정리기 시간 상한')
+        signal.signal(signal.SIGALRM,timeout)
+        signal.alarm(50)
+        overall=time.monotonic()+50
+        store.reconciling=True
+        store.reaped_cycle={}
+        previous_timeout=store.db.execute('PRAGMA busy_timeout').fetchone()[0]
+        store.db.execute('PRAGMA busy_timeout=100')
+        visited=[]; errors={}
+        try:
+            for stage in range(1,9):
+                visited.append(stage)
+                deadline=min(overall,time.monotonic()+(20 if stage==8 else 4))
+                if deadline<=time.monotonic():
+                    errors[stage]='전체 시간 상한'; continue
+                signal.setitimer(signal.ITIMER_REAL,max(.001,deadline-time.monotonic()))
+                try:
+                    with reconcile_budget(deadline):
+                        h.reconcile_stage(store,stage,deadline)
+                except Exception as exc:
+                    errors[stage]=str(exc)
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL,0)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM,old_handler)
+            store.reconciling=False
+            store.db.execute('PRAGMA busy_timeout=%d'%previous_timeout)
+        return dict(visited=visited,errors=errors)

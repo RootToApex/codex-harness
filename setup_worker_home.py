@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare an isolated worker home. Never overwrite an existing path."""
+"""Prepare an isolated worker home. Update AGENTS.md only with explicit --update."""
 import argparse
 import difflib
 import json
@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 
-def plan(home, auth_source):
+def plan(home, auth_source, update=False):
     actions = []
     for name in ('config.toml', 'AGENTS.md', 'auth.json'):
         target = home / name
@@ -27,6 +27,8 @@ def plan(home, auth_source):
                 current = None
             match = (current == desired and target.is_symlink() == (name == 'auth.json'))
             item['action'] = 'unchanged' if match else 'conflict'
+            if update and name == 'AGENTS.md' and target.is_file() and not target.is_symlink() and not match:
+                item.update(action='update', content=desired)
             if not match and name != 'auth.json' and isinstance(current, str):
                 item['diff'] = ''.join(difflib.unified_diff(current.splitlines(True), desired.splitlines(True), fromfile='existing', tofile='template'))
             elif not match:
@@ -42,15 +44,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('home', nargs='?', default='~/.codex-worker')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--update', action='store_true')
     args = parser.parse_args(argv)
     home = Path(args.home).expanduser().absolute()
     if home.is_symlink():
         parser.error('일꾼 홈 루트는 심볼릭 링크일 수 없습니다')
     auth = Path.home() / '.codex/auth.json'
-    actions = plan(home, auth)
+    actions = plan(home, auth, args.update)
     if not args.dry_run:
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
         for item in actions:
+            if item['action'] == 'update':
+                from harness import atomic_bytes
+                atomic_bytes(item['path'], item['content'].encode())
+                continue
             if item['action'] != 'create':
                 continue
             try:

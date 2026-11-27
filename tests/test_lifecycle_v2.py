@@ -1,0 +1,517 @@
+"""Lifecycle v2 contracts, offline and confined to temporary fixtures."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import harness as h
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def report(status='completed'):
+    return dict(schema_version=2, status=status, summary='확인한 결과',
+                criteria_results=[dict(criterion='C1', met=True, evidence='실행 출력')],
+                blocking_questions=[], observations=[], remaining_work=[], blockers=[],
+                extension_request=None, findings=[], files_read=[], files_changed=[],
+                checks=[], sources=[], uncertainties=[])
+
+
+class ReportV2Tests(unittest.TestCase):
+    def validate(self, value):
+        h.validate_schema(value, h.read_json(ROOT / 'schemas/report.schema.json'))
+        return h.validate_report_semantics(value, ['기준'])
+
+    def test_four_statuses_and_observations(self):
+        for status in ('completed', 'partial', 'blocked', 'failed'):
+            value = report(status)
+            value['observations'] = [dict(id='O1', text='후속 권고')]
+            if status == 'partial':
+                value['remaining_work'] = [dict(id='W1', what='남은 일', criteria=['C1'])]
+            if status == 'blocked':
+                value['blockers'] = [dict(id='B1', what='장애', needs='조치')]
+            self.assertEqual(self.validate(value), [])
+
+    def test_contract_violations(self):
+        changes = [dict(status='done'), dict(schema_version=1), dict(summary=' '),
+                   dict(criteria_results=[]),
+                   dict(criteria_results=[dict(criterion='C1', met=False, evidence='미완료')]),
+                   dict(blocking_questions=[dict(id='Q1', question='답?', blocks=['C1'], why='필요')]),
+                   dict(extension_request=dict(id='E1', what='범위', why='필요')),
+                   dict(status='partial'), dict(status='blocked'),
+                   dict(observations=[dict(id='C1', text='중복')]),
+                   dict(blockers=[dict(id='B1', what='장애', needs=['배열'])])]
+        for change in changes:
+            with self.subTest(change=change):
+                value = dict(report(), **change)
+                try:
+                    errors = self.validate(value)
+                except h.HarnessError:
+                    continue
+                self.assertTrue(errors)
+
+    def test_missing_fields_and_unknown_keywords(self):
+        for key in report():
+            value = report()
+            del value[key]
+            with self.assertRaises(h.HarnessError):
+                self.validate(value)
+        for schema in ({'const': 2}, {'type': 'array', 'items': {'unknown': True}},
+                       {'anyOf': [{}, {'const': 2}]}):
+            with self.assertRaises(h.HarnessError):
+                h.validate_schema([], schema)
+
+    def test_global_ids_references_and_whitespace(self):
+        value = report('partial')
+        value['remaining_work'] = [dict(id='W1', what='일', criteria=['C2'])]
+        self.assertTrue(self.validate(value))
+        value['remaining_work'][0]['criteria'] = ['C1']
+        value['observations'] = [dict(id='W1', text='중복')]
+        self.assertTrue(self.validate(value))
+        value['observations'] = [dict(id='O1', text=' ')]
+        self.assertTrue(self.validate(value))
+
+from tests import test_harness as fixtures
+
+
+class LifecycleCommandTests(unittest.TestCase):
+    setUp = fixtures.HarnessTests.setUp
+    tearDown = fixtures.HarnessTests.tearDown
+    cli = fixtures.HarnessTests.cli
+    start = fixtures.HarnessTests.start
+    wait = fixtures.HarnessTests.wait
+    db_job = fixtures.HarnessTests.db_job
+    db_run = fixtures.HarnessTests.db_run
+    review = fixtures.HarnessTests.review
+    await_worker = fixtures.HarnessTests.await_worker
+    harness_check = fixtures.HarnessTests.harness_check
+
+    def store(self):
+        env = mock.patch.dict(os.environ, self.env, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        store = h.Store()
+        self.addCleanup(store.db.close)
+        return store
+
+    def test_completed_observations_and_contract_repair_prompt(self):
+        self.assertEqual(self.wait(self.start('observation'))['state'], 'review_ready')
+        self.doc['title'] += ' invalid'
+        job = self.start('unmet')
+        value = self.wait(job)
+        self.assertEqual((value['state'], value['reason']), ('awaiting_continue', 'report_contract'))
+        self.assertTrue(value['report_errors'])
+        answer = self.base / 'answer.txt'
+        answer.write_text('보고 수정')
+        self.env['FAKE_CODEX_SCENARIO'] = 'normal'
+        self.cli('resume', job, '--input', str(answer))
+        self.assertEqual(self.wait(job)['state'], 'review_ready')
+        prompt = json.loads(self.trace.read_text().splitlines()[-1])['prompt']
+        self.assertIn('보고만 다시 작성', prompt)
+        self.assertIn('C1:', prompt)
+
+    def test_checks_copy_preserves_checkpoint_and_resume(self):
+        self.harness_check("from pathlib import Path; Path('doc.txt').write_text('check mutation'); raise SystemExit(1)")
+        job = self.start()
+        value = self.wait(job)
+        self.assertEqual((value['state'], value['reason']), ('awaiting_continue', 'checks_failed'))
+        data = self.db_job(job)
+        self.assertEqual(Path(data['work_dir'], 'doc.txt').read_text(), 'changed\n')
+        self.assertEqual(h.digest(h.canonical(h.snapshot(Path(data['work_dir'])))), data['checkpoint_hash'])
+        answer = self.base / 'answer.txt'
+        answer.write_text('다시 확인')
+        self.cli('resume', job, '--input', str(answer))
+        self.assertEqual(self.wait(job)['state'], 'awaiting_continue')
+
+    def test_blocked_and_execution_errors_precede_checks(self):
+        self.harness_check('raise SystemExit(1)')
+        for scenario, state, reason in [('question', 'awaiting_input', 'blocking_questions'),
+                                        ('blocked', 'awaiting_continue', 'blockers'),
+                                        ('scope', 'failed', 'scope_violation'),
+                                        ('503', 'awaiting_continue', 'transient_error')]:
+            self.doc['title'] = scenario
+            value = self.wait(self.start(scenario))
+            self.assertEqual((value['state'], value['reason']), (state, reason))
+
+    def test_close_accepted_and_failure_acknowledged(self):
+        job = self.start('no_changes')
+        self.wait(job)
+        missing = self.cli('close', job, '--outcome', 'accepted', '--request-id', 'missing-note', expect=2)
+        self.assertTrue(missing['rejected'])
+        self.assertEqual(self.cli('status', '--request-id', 'missing-note')['status'], 'finished')
+        value = self.cli('close', job, '--outcome', 'accepted', '--note', '채택')
+        self.assertEqual((value['state'], value['outcome'], value['needs_disposition']), ('closed', 'accepted', False))
+        self.doc['title'] += ' failed'
+        job = self.start('failed_report')
+        self.assertTrue(self.wait(job)['needs_disposition'])
+        value = self.cli('close', job, '--outcome', 'failure_acknowledged', '--note', '실패 확인')
+        self.assertEqual(value['outcome'], 'failure_acknowledged')
+
+    def test_supervisor_labels_disappear_after_success_failure_and_resume(self):
+        for scenario,state in (('normal','review_ready'),('error_completed','failed'),('question','awaiting_input')):
+            with self.subTest(scenario=scenario):
+                self.doc['title']='launchd cleanup '+scenario
+                job=self.start(scenario)
+                self.assertEqual(self.wait(job)['state'],state)
+                self.assertEqual(list((self.state/'test-launchd').glob('harness.'+job+'.*')),[])
+                if scenario=='question':
+                    first=self.db_job(job)['latest_run_id']
+                    answer=self.base/'launchd-resume.txt';answer.write_text('계속')
+                    self.cli('resume',job,'--input',str(answer))
+                    self.assertEqual(self.wait(job)['state'],'review_ready')
+                    self.assertNotEqual(self.db_job(job)['latest_run_id'],first)
+                    self.assertEqual(list((self.state/'test-launchd').glob('harness.'+job+'.*')),[])
+
+    def test_queued_cancel_removes_supervisor_registration(self):
+        self.env.update(HARNESS_MAX_WORKERS='1',HARNESS_IDLE_TIMEOUT='30',HARNESS_TOTAL_TIMEOUT='30')
+        active=self.start('idle'); self.await_worker(active)
+        self.doc['title']+=' queued'
+        job=self.start()
+        deadline=time.monotonic()+5
+        while not self.db_job(job).get('supervisor'):
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.01)
+        self.assertEqual(self.db_job(job)['state'],'queued')
+        self.assertEqual(self.cli('cancel',job,'--reason','대기 취소')['state'],'cancelled')
+        self.assertEqual(list((self.state/'test-launchd').glob('harness.'+job+'.*')),[])
+        self.assertEqual(self.db_job(active)['state'],'running')
+        self.assertTrue(list((self.state/'test-launchd').glob('harness.'+active+'.*')))
+
+    def test_modified_accept_rejected_superseded_requires_parent(self):
+        job = self.start()
+        self.wait(job)
+        self.cli('close', job, '--outcome', 'accepted', '--note', '채택', expect=2)
+        self.cli('close', job, '--outcome', 'superseded', '--successor', 'f'*32, expect=2)
+        self.doc['title'] += ' successor'
+        self.doc['parent_job_id'] = job
+        successor = self.start('no_changes')
+        self.wait(successor)
+        value = self.cli('close', job, '--outcome', 'superseded', '--successor', successor)
+        self.assertEqual(value['outcome'], 'superseded')
+
+    def test_revision_epoch_rejection_replay_and_fingerprint(self):
+        job = self.start('no_changes')
+        value = self.wait(job)
+        args = ['close', job, '--outcome','accepted','--note','채택','--request-id','reject-once',
+                '--expect-revision', str(value['revision']-1)]
+        rejected = self.cli(*args, expect=4)
+        self.assertTrue(rejected['rejected'])
+        self.assertEqual(self.cli(*args, expect=4), rejected)
+        self.cli(*(args[:-1] + [str(value['revision'])]), expect=2)
+        self.cli('close',job,'--outcome','accepted','--note','채택','--expect-epoch','2', expect=4)
+        args = ['close',job,'--outcome','accepted','--note','채택','--request-id','close-once',
+                '--expect-revision',str(value['revision'])]
+        result = self.cli(*args)
+        self.assertEqual(self.cli(*args), result)
+        self.assertEqual(self.cli('status','--request-id','close-once')['result'], result)
+        self.assertEqual(self.cli('status','--request-id','unknown')['status'], 'unknown')
+
+    def test_handoff_take_and_apply_interrupted_dispositions(self):
+        job = self.start()
+        self.wait(job)
+        owner = self.cli('handoff',job,'--to','owner','--note','사용자 판단')
+        self.assertEqual(owner['responsible']['kind'], 'owner')
+        self.cli('close',job,'--outcome','rejected','--note','거절', expect=2)
+        taken = self.cli('take',job)
+        self.assertEqual(taken['responsible']['epoch'], owner['responsible']['epoch'] + 1)
+        store = self.store()
+        store.patch(job,state='apply_interrupted')
+        self.cli('cancel',job,'--reason','중단', expect=2)
+        self.cli('close',job,'--outcome','rejected','--note','거절', expect=2)
+
+    def test_apply_op_exclusion_running_replay_and_owner_completion(self):
+        job = self.start()
+        self.wait(job)
+        fingerprint = self.review(job)
+        store = self.store()
+        revision = store.get(job)['revision']
+        observed = []
+        def during(event, journal=None, file=None, step=None):
+            if event != 'before_rename' or step['role'] != 'primary':
+                return
+            row = store.db.execute('SELECT status,op_id,attempt_id FROM requests WHERE request_id=?', ('apply-once',)).fetchone()
+            self.assertEqual(row[0], 'running')
+            self.assertEqual(store.db.execute('SELECT stage FROM apply_attempts WHERE attempt_id=?',(row[2],)).fetchone()[0], 'journaled')
+            for command, options in [('close',dict(outcome='rejected',note='거절')),('cancel',dict(reason='중단')),
+                                     ('handoff',dict(to='owner',note='넘김')),('take',{})]:
+                result, code = h.dispose_job(store,command,job,options,request_id='concurrent-'+command,
+                                            expect_revision=revision)
+                self.assertEqual(code,4)
+                self.assertEqual(result['reason'],'진행 중 명령 있음')
+            result, code = h.apply_job(store,job,fingerprint,None,request_id='apply-once',expect_revision=revision)
+            self.assertEqual(result['request_status'],'running')
+            self.assertEqual(code,0)
+            result, code = h.apply_job(store,job,fingerprint,None,request_id='apply-other',expect_revision=revision)
+            self.assertEqual(code,4)
+            store.patch(job,responsible=dict(kind='owner',id=None,epoch=2))
+            observed.append(True)
+        with mock.patch.object(h.apply_v2,'checkpoint',side_effect=during):
+            value, code = h.apply_job(store,job,fingerprint,None,request_id='apply-once',expect_revision=revision)
+        self.assertTrue(observed)
+        self.assertEqual((code,value['state'],value['responsible']['kind']),(0,'applied','owner'))
+        self.assertEqual(store.db.execute('SELECT COUNT(*) FROM ops').fetchone()[0],0)
+        self.assertEqual(h.request_status(store,'apply-once')['result'],value)
+
+    def test_start_resume_admission_finished_before_spawn(self):
+        store = self.store()
+        path = self.base/'instruction.json'
+        h.save_json(path,self.doc)
+        def die(s,j):
+            value = h.request_status(s,'start-die')
+            self.assertEqual(value['status'],'finished')
+            self.assertEqual(value['result']['state'],'queued')
+            self.assertEqual(s.db.execute('SELECT COUNT(*) FROM ops').fetchone()[0],0)
+            raise SystemExit('caller died')
+        with mock.patch.object(h,'spawn_supervisor',side_effect=die), self.assertRaises(SystemExit):
+            h.start(store,path,request_id='start-die')
+        saved = h.request_status(store,'start-die')['result']
+        with mock.patch.object(h,'spawn_supervisor') as spawn:
+            value, code = h.start(store,path,request_id='start-die')
+            self.assertEqual(value,saved)
+            spawn.assert_not_called()
+        # Use a separate instruction for a real resumable execution.
+        self.doc['title'] += ' resumable'
+        job = self.start('question')
+        self.wait(job)
+        answer = self.base/'answer.txt'; answer.write_text('계속')
+        def resume_die(s,j):
+            value = h.request_status(s,'resume-die')
+            self.assertEqual(value['status'],'finished')
+            self.assertEqual(value['result']['state'],'queued')
+            resource = s.db.execute("SELECT owner_run,state FROM resources WHERE job_id=? AND kind='workspace'",(job,)).fetchone()
+            self.assertEqual(resource,(j['latest_run_id'],'retained_for_resume'))
+            raise SystemExit('caller died')
+        revision = store.get(job)['revision']
+        with mock.patch.object(h,'spawn_supervisor',side_effect=resume_die), self.assertRaises(SystemExit):
+            h.resume_job(store,job,answer,request_id='resume-die',expect_revision=revision)
+        saved = h.request_status(store,'resume-die')['result']
+        with mock.patch.object(h,'spawn_supervisor') as spawn:
+            self.assertEqual(h.resume_job(store,job,answer,request_id='resume-die',expect_revision=revision)[0],saved)
+            spawn.assert_not_called()
+
+    def test_reconcile_starts_committed_start_and_resume_after_caller_death(self):
+        self.env['FAKE_CODEX_SCENARIO']='question'
+        store=self.store(); path=self.base/'instruction-crash.json';h.save_json(path,self.doc)
+        with mock.patch.object(h,'spawn_supervisor',side_effect=SystemExit),self.assertRaises(SystemExit):
+            h.start(store,path,request_id='admit-start')
+        accepted=h.request_status(store,'admit-start')['result']; job=accepted['job_id'];self.jobs.append(job)
+        data=store.get(job)
+        self.assertFalse(Path(data['raw_dir']).exists())
+        self.assertIn(store.run(data['latest_run_id'])['artifact_dir'],data['raw_paths'])
+        self.assertEqual(h.request_status(store,'admit-start')['status'],'finished')
+        import time
+        with mock.patch.dict(os.environ,{'HARNESS_STATE_DIR':str(store.root)},clear=True):
+            h.reconcile_queued(store,job,time.monotonic()+4)
+        self.assertEqual(self.wait(job)['state'],'awaiting_input')
+        answer=self.base/'resume-crash.txt';answer.write_text('계속')
+        with mock.patch.object(h,'spawn_supervisor',side_effect=SystemExit),self.assertRaises(SystemExit):
+            h.resume_job(store,job,answer,request_id='admit-resume')
+        retained=store.get(job)['work_dir']
+        self.assertTrue(Path(retained).exists())
+        self.assertEqual(h.request_status(store,'admit-resume')['status'],'finished')
+        h.reconcile_queued(store,job,time.monotonic()+4)
+        self.assertEqual(self.wait(job)['state'],'review_ready')
+        self.assertEqual(h.request_status(store,'admit-start')['result'],accepted)
+
+    def test_stale_run_final_write_and_cancel_at_publication(self):
+        job = self.start('question'); self.wait(job)
+        store = self.store()
+        original = store.get(job)
+        self.assertFalse(h.finish(store,job,'failed','old',original['latest_run_id']))
+        self.assertEqual(store.get(job)['revision'],original['revision'])
+        store.patch(job,state='running')
+        before = store.get(job)
+        self.assertFalse(h.finish(store,job,'failed','stale','old-run'))
+        self.assertEqual(store.get(job)['revision'],before['revision'])
+        import contextlib
+        transaction=store.transaction
+        fired=[]
+        @contextlib.contextmanager
+        def cancel_first():
+            with transaction():
+                if not fired:
+                    fired.append(True)
+                    store.patch(job,cancel_requested='중단',cancel_reason='중단')
+                yield
+        with mock.patch.object(store,'transaction',side_effect=cancel_first):
+            self.assertTrue(h.finish(store,job,'awaiting_input','blocking_questions',before['latest_run_id']))
+        from tests.phase3_fixture import collect
+        collect(store)
+        self.assertEqual(store.get(job)['state'],'cancelled')
+        self.assertFalse(Path(before['work_dir']).exists())
+
+    def test_orphaned_queued_resume_returns_to_continue_and_retains_workspace(self):
+        job = self.start('question'); self.wait(job)
+        store = self.store()
+        answer = self.base/'answer.txt'; answer.write_text('계속')
+        with mock.patch.object(h, 'spawn_supervisor'):
+            value, code = h.resume_job(store, job, answer)
+        self.assertEqual((code, value['state']), (0, 'queued'))
+        with mock.patch.object(h,'spawn_supervisor',side_effect=OSError('launchd failure')):
+            h.recover_orphans(store)
+        self.assertEqual(store.get(job)['state'], 'awaiting_continue')
+        self.assertEqual(store.get(job)['reason'], 'supervisor_lost')
+        self.assertTrue(Path(store.get(job)['work_dir']).exists())
+
+    def test_partial_apply_requires_disposition_and_legacy_flags_do_not_affect_new_jobs(self):
+        job = self.start('partial'); self.wait(job)
+        fingerprint = self.review(job)
+        store = self.store()
+        result, code = h.apply_job(store, job, fingerprint, None, request_id='missing-partial')
+        self.assertEqual(code, 4)
+        self.assertIn('--partial', result['reason'])
+        result, code = h.apply_job(store, job, fingerprint, None, request_id='partial-applied',
+                                  partial=True, remaining='dropped', note='사용자가 남은 일을 제외',
+                                  keep_current=True, ack_files=['irrelevant'])
+        self.assertEqual((code, result['state']), (0, 'applied'))
+
+    def test_cancel_running_request_finishes_and_does_not_start_checks(self):
+        self.harness_check('print("must not run")')
+        job = self.start('idle'); self.await_worker(job)
+        store = self.store()
+        result, code = h.cancel_job(store, job, '중단', request_id='cancel-running')
+        self.assertEqual(code, 0)
+        self.assertEqual(h.request_status(store, 'cancel-running')['status'], 'finished')
+        self.assertEqual(store.db.execute('SELECT COUNT(*) FROM ops').fetchone()[0], 0)
+        self.assertEqual(self.wait(job)['state'], 'cancelled')
+        self.assertEqual(list((self.state/'test-launchd').glob('harness.'+job+'.*')),[])
+        self.assertFalse(any(json.loads(line)['args'][0] == 'sandbox' for line in self.trace.read_text().splitlines()))
+
+    def test_db_request_rollback_is_atomic(self):
+        job = self.start('no_changes'); self.wait(job)
+        store = self.store(); before = store.get(job)
+        generation = store.db.execute('SELECT generation FROM meta').fetchone()[0]
+        def die():
+            store.patch(job, state='closed', outcome='accepted')
+            raise SystemExit('before request commit')
+        with self.assertRaises(SystemExit):
+            h.accept_request(store, 'close', job, {}, die, request_id='crash', expect_revision=before['revision'])
+        self.assertEqual(store.get(job), before)
+        self.assertEqual(h.request_status(store, 'crash')['status'], 'unknown')
+        self.assertEqual(store.db.execute('SELECT COUNT(*) FROM ops').fetchone()[0], 0)
+        self.assertEqual(store.db.execute('SELECT generation FROM meta').fetchone()[0], generation)
+
+    def test_interrupted_apply_keeps_request_op_attempt_for_later_recovery(self):
+        job = self.start(); self.wait(job)
+        fingerprint = self.review(job); store = self.store()
+        revision = store.get(job)['revision']
+        with mock.patch.object(h.apply_v2, 'checkpoint', side_effect=SystemExit('process died')), self.assertRaises(SystemExit):
+            h.apply_job(store, job, fingerprint, None, request_id='apply-died', expect_revision=revision)
+        request = h.request_status(store, 'apply-died')
+        self.assertEqual(request['status'], 'running')
+        self.assertEqual(store.db.execute('SELECT stage FROM apply_attempts WHERE attempt_id=?',
+                                         (request['attempt_id'],)).fetchone()[0], 'accepted')
+        replay, code = h.apply_job(store, job, fingerprint, None, request_id='apply-died', expect_revision=revision)
+        self.assertEqual((code, replay['request_status']), (0, 'running'))
+        self.assertEqual((self.target/'doc.txt').read_text(), 'original\n')
+        self.assertEqual(store.db.execute('SELECT COUNT(*) FROM ops').fetchone()[0], 1)
+
+    def test_concurrent_revision_commands_have_one_winner(self):
+        import concurrent.futures
+        import threading
+        job = self.start('no_changes'); value = self.wait(job)
+        self.store()  # Install the fixture's state directory for both callers.
+        barrier = threading.Barrier(2)
+        def close(index):
+            store = h.Store()
+            try:
+                barrier.wait(timeout=5)
+                return h.dispose_job(store, 'close', job, dict(outcome='accepted', note='채택'),
+                                     request_id='race-' + str(index), expect_revision=value['revision'])[1]
+            finally:
+                store.db.close()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            codes = list(pool.map(close, range(2)))
+        self.assertEqual(sorted(codes), [0, 4])
+
+    def test_execution_errors_and_scope_precede_completed_partial_reports(self):
+        for scenario, reason in [('error_completed', 'permission_denied'), ('scope_partial', 'scope_violation')]:
+            self.doc['title'] = scenario
+            result = self.wait(self.start(scenario))
+            self.assertEqual(result['state'], 'failed')
+            self.assertEqual(result['reason'], reason)
+
+    def test_resumability_requires_checkpoint_thread_and_workspace(self):
+        for missing in ('checkpoint_hash', 'thread_id', 'work_dir'):
+            self.doc['title'] = missing
+            job = self.start('question'); self.wait(job)
+            store = self.store()
+            store.patch(job, state='running', **{missing: None})
+            self.assertTrue(h.finish(store, job, 'awaiting_continue', 'partial'))
+            self.assertEqual(store.get(job)['state'], 'failed')
+
+    def test_partial_apply_db_failure_retains_resumable_workspace(self):
+        job = self.start('partial'); self.wait(job)
+        fingerprint = self.review(job); store = self.store()
+        before = store.get(job)
+        original = store.patch
+        def fail_applied(job_id, **fields):
+            if fields.get('state') == 'applied':
+                raise OSError('completion failed')
+            return original(job_id, **fields)
+        with mock.patch.object(store, 'patch', side_effect=fail_applied), self.assertRaises(OSError):
+            h.apply_job(store, job, fingerprint, None, request_id='db-failure',
+                        partial=True, remaining='dropped', note='명시 처분')
+        self.assertEqual(store.get(job)['state'], 'awaiting_continue')
+        self.assertEqual(h.request_status(store, 'db-failure')['status'], 'running')
+        self.assertTrue(Path(before['work_dir']).is_dir())
+        self.assertEqual(h.digest(h.canonical(h.snapshot(Path(before['work_dir'])))), before['checkpoint_hash'])
+        self.assertEqual((self.target/'doc.txt').read_text(), 'changed\n')
+        with mock.patch.object(h.lc, 'alive', return_value=False):
+            h.apply_v2.reconcile_job(store, job)
+        self.assertEqual(store.get(job)['state'], 'applied')
+        self.assertEqual(h.request_status(store, 'db-failure')['status'], 'finished')
+
+    def test_worker_home_version_and_update(self):
+        import setup_worker_home as setup
+        worker = Path(self.env['HARNESS_WORKER_HOME'])
+        (worker/'AGENTS.md').write_text('old')
+        path = self.base/'instruction.json'; h.save_json(path,self.doc)
+        result = self.cli('start','--instruction',str(path),expect=2)
+        self.assertIn('일꾼 홈 갱신 필요',result['reason'])
+        auth = worker/'auth.json'; auth.write_text('preserve')
+        config = worker/'config.toml'; config.write_text('preserve')
+        actions = setup.plan(worker,self.base/'auth-source',update=True)
+        self.assertEqual(next(a for a in actions if a['path'].endswith('AGENTS.md'))['action'],'update')
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            setup.main([str(worker),'--update'])
+        self.assertEqual(auth.read_text(),'preserve')
+        self.assertEqual(config.read_text(),'preserve')
+        self.assertEqual((worker/'AGENTS.md').read_text(),(ROOT/'worker_home/AGENTS.md').read_text())
+
+
+class StoreV2Tests(unittest.TestCase):
+    def test_revision_generation_and_legacy_schema_upgrade(self):
+        with tempfile.TemporaryDirectory(dir=ROOT/'tests') as tmp:
+            with mock.patch.dict(os.environ,HARNESS_STATE_DIR=tmp):
+                db=sqlite3.connect(str(Path(tmp)/'harness.sqlite3'))
+                db.execute('CREATE TABLE jobs(job_id TEXT PRIMARY KEY,state TEXT,created REAL,updated REAL,instruction_hash TEXT,data TEXT)')
+                job=dict(job_id='legacy',state='awaiting_resume',created=1,instruction_hash='old')
+                db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?)',('legacy','awaiting_resume',1,1,'old',json.dumps(job)))
+                db.commit(); db.close()
+                store=h.Store()
+                try:
+                    self.assertEqual(store.get('legacy')['state'],'awaiting_resume')
+                    gen=store.db.execute('SELECT generation FROM meta').fetchone()[0]
+                    with store.transaction():
+                        store.patch('legacy',reason='one')
+                        store.patch('legacy',reason='two')
+                    self.assertEqual(store.get('legacy')['revision'],2)
+                    self.assertEqual(store.db.execute('SELECT generation FROM meta').fetchone()[0],gen+1)
+                    with self.assertRaises(RuntimeError),store.transaction():
+                        store.patch('legacy',reason='rollback')
+                        raise RuntimeError()
+                    self.assertEqual(store.get('legacy')['revision'],2)
+                    self.assertEqual(store.get('legacy')['reason'],'two')
+                finally:
+                    store.db.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

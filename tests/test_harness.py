@@ -7,12 +7,14 @@ import os
 from pathlib import Path
 import re
 import signal
+import shlex
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import uuid
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,25 +22,74 @@ sys.path.insert(0, str(ROOT))
 import harness as h
 
 
+class ProcIdentityTests(unittest.TestCase):
+    def test_darwin_permission_denied_is_not_our_process(self):
+        identity = dict(pid=12345, pgid=12345, birth=[1, 2])
+        with contextlib.closing(sqlite3.connect(':memory:')) as db:
+            db.executescript('CREATE TABLE jobs(state TEXT, data TEXT); CREATE TABLE runs(data TEXT);')
+            db.execute('INSERT INTO jobs VALUES (?, ?)',
+                       ('review_ready', json.dumps(dict(supervisor=identity))))
+            db.execute('INSERT INTO runs VALUES (?)', (json.dumps(dict(process=identity)),))
+            with mock.patch.object(h.sys, 'platform', 'darwin'), \
+                    mock.patch.object(h.ctypes, 'CDLL') as library, \
+                    mock.patch.object(h.os, 'kill', side_effect=PermissionError):
+                library.return_value.proc_pidinfo.return_value = 0
+                results = {}
+                for name, call, expected in (
+                        ('proc_identity', lambda: h.proc_identity(identity['pid']), None),
+                        ('same_process', lambda: h.same_process(identity), False),
+                        ('migration.busy', lambda: h.migration.busy(db), [])):
+                    with self.subTest(name=name):
+                        results[name] = call()
+                        self.assertEqual(results[name], expected)
+                print('PID_EPERM_REGRESSION ' + json.dumps(results, sort_keys=True))
+
+
+class ReadmeCliTests(unittest.TestCase):
+    def test_readme_top_block_commands_parse(self):
+        block = (ROOT / 'README.md').read_text().split('```text', 1)[1].split('```', 1)[0]
+        replacements = dict(JOB_ID='a' * 32, SHA256='b' * 64, REV='2', EPOCH='3')
+        for command in ('START', 'RESUME', 'REVIEW', 'APPLY', 'CANCEL', 'CLOSE', 'HANDOFF'):
+            replacements[command + '_ID'] = command.lower() + '-request'
+        commands = [shlex.split(line)[2:] for line in block.splitlines()
+                    if line.startswith('python3 harness.py ')]
+        self.assertTrue(commands)
+        for tokens in commands:
+            with self.subTest(command=tokens):
+                args = h.parse_args([replacements.get(token, token) for token in tokens])
+                self.assertEqual(args.command, tokens[0])
+        print('README_CLI_PARSE commands=%d' % len(commands))
+
+
 class HarnessTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix='harness-test-', dir=ROOT / 'tests')
-        self.base = Path(self.tmp.name)
+        from tests import phase3_fixture
+        self.addCleanup(phase3_fixture.install(h))
+        identity_patch = mock.patch.object(h.lc, 'boot_id', return_value='offline-test-boot')
+        identity_patch.start()
+        self.addCleanup(identity_patch.stop)
+        self.tmp = tempfile.TemporaryDirectory(prefix='harness-test-', dir=os.environ.get('TMPDIR', tempfile.gettempdir()))
+        self.base = Path(self.tmp.name).resolve()
         self.target = self.base / 'target'
         self.target.mkdir()
         (self.target / 'doc.txt').write_text('original\n')
         self.state = self.base / 'state'
         self.trace = self.base / 'trace.jsonl'
-        self.env = dict(os.environ, HARNESS_STATE_DIR=str(self.state),
+        self.env = dict(os.environ, CLAUDE_PID=str(os.getpid()), CLAUDE_CODE_SESSION_ID='fixture-session', HARNESS_STATE_DIR=str(self.state),
                         HARNESS_WORKER_HOME=str(self.base / 'worker'),
                         HARNESS_CODEX_CMD=json.dumps([sys.executable, str(ROOT / 'tests/fake_codex.py')]),
-                        HARNESS_IDLE_TIMEOUT='2', HARNESS_TOTAL_TIMEOUT='5',
+                        HARNESS_TMP_BASE=str(self.base), HARNESS_IDLE_TIMEOUT='2', HARNESS_TOTAL_TIMEOUT='5',
                         FAKE_CODEX_TRACE=str(self.trace), FAKE_CODEX_SCENARIO='normal', GIT_CEILING_DIRECTORIES=str(self.base),
                         PYTHONDONTWRITEBYTECODE='1')
         for key in ('HARNESS_MAX_WORKERS',):
             self.env.pop(key, None)
+        worker = Path(self.env['HARNESS_WORKER_HOME'])
+        worker.mkdir()
+        (worker / 'AGENTS.md').write_text((ROOT / 'worker_home/AGENTS.md').read_text())
         self.jobs = []
+        self.apply_requests = {}
         self.doc = json.loads((ROOT / 'examples/instruction-edit.json').read_text())
+        self.doc['model_reason'] = '가짜 CLI로 실행·재개와 검사 기록을 검증하는 오프라인 회귀 시험이다.'
         self.doc.update(target_dir=str(self.target), read_scope=['doc.txt'], write_scope=['doc.txt'], checks=[])
         self.doc['empty_reasons']['checks'] = '가짜 CLI 상태 시험; 별도 검사 없음'
 
@@ -63,7 +114,30 @@ class HarnessTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def cli(self, *args, expect=0, env=None):
-        p = subprocess.run([sys.executable, str(ROOT / 'harness.py'), *args],
+        args = list(args)
+        if len(args) > 1 and args[0] == 'apply' and '--request-id' not in args and args[1] in self.apply_requests:
+            if self.db_job(args[1])['state'] == 'applied':
+                args = list(self.apply_requests[args[1]])
+        mutating = args[0] in ('start','resume','cancel','apply','recover-apply','close','handoff','take') or (args[0] == 'result' and '--reviewed' in args)
+        if mutating and '--request-id' not in args:
+            args += ['--request-id', uuid.uuid4().hex]
+        if mutating and args[0] != 'start' and len(args) > 1 and '--expect-revision' not in args:
+            try:
+                with sqlite3.connect(self.state / 'harness.sqlite3') as db:
+                    row = db.execute('SELECT revision,responsible_epoch FROM jobs WHERE job_id=?', (args[1],)).fetchone()
+                revision, epoch = row if row else (1,1)
+            except sqlite3.Error:
+                revision, epoch = 1,1
+            args += ['--expect-revision', str(revision)]
+            if '--expect-epoch' not in args:
+                args += ['--expect-epoch', str(epoch)]
+        if len(args) > 1 and args[0] == 'apply' and '--partial' not in args:
+            try:
+                if self.db_job(args[1])['state'] == 'awaiting_continue':
+                    args += ['--partial', '--remaining', 'dropped', '--note', '기존 부분 적용 회귀의 명시 처분']
+            except (sqlite3.Error, TypeError):
+                pass
+        p = subprocess.run([sys.executable, str(ROOT / 'tests/run_session_fixture.py'), 'harness', *args],
                            env=env or self.env, capture_output=True, text=True, timeout=25)
         lines = p.stdout.splitlines()
         self.assertEqual(len(lines), 1, (args, p.stdout, p.stderr))
@@ -72,6 +146,18 @@ class HarnessTests(unittest.TestCase):
             self.assertIn(key, value)
         if expect is not None:
             self.assertEqual(p.returncode, expect, (args, value, p.stderr))
+        if args[0] in ('wait','close','cancel','apply') and p.returncode == 0:
+            from tests import phase3_fixture
+            with mock.patch.dict(os.environ, env or self.env, clear=True):
+                collector = h.Store()
+                try:
+                    phase3_fixture.collect(collector)
+                    if args[0] == 'wait' and value.get('job_id'):
+                        value = h.summary(collector, collector.get(value['job_id']))
+                finally:
+                    collector.db.close()
+        if args[0] == 'apply' and p.returncode == 0 and value['state'] == 'applied':
+            self.apply_requests[args[1]] = list(args)
         return value
 
     def start(self, scenario='normal', doc=None):
@@ -107,6 +193,155 @@ class HarnessTests(unittest.TestCase):
         self.cli('result', job, '--reviewed', value['change_hash'])
         return value['change_hash']
 
+    def harness_check(self, code="from pathlib import Path; print(Path('doc.txt').read_text())", **kw):
+        check = dict(id='local', actor='harness', command=[sys.executable, '-c', code],
+                     cwd='.', expected='exit 0', required=True)
+        check.update(kw)
+        self.doc['checks'] = [check]
+        return check
+
+    def test_harness_check_pass_apply_and_cleanup(self):
+        check = self.harness_check()
+        job = self.start()
+        result = self.wait(job)
+        self.assertEqual((result['state'], result['reason']), ('review_ready', 'completed'))
+        record = result['verification'][0]
+        self.assertEqual(record['actor'], 'harness')
+        self.assertEqual(record['command'], check['command'])
+        self.assertEqual(record['change_hash'], result['change_hash'])
+        self.assertTrue(record['passed'])
+        self.assertEqual(record['exit_code'], 0)
+        self.assertLessEqual(record['started'], record['ended'])
+        self.assertEqual(Path(record['stdout_path']).read_text(), 'changed\n\n')
+        self.assertIn(self.state / 'jobs' / job, Path(record['stdout_path']).parents)
+        self.assertTrue(Path(record['stderr_path']).exists())
+        self.assertFalse(Path(record['cwd']).exists())
+        self.assertFalse((self.state / 'work' / job).exists())
+        sandbox_traces = [entry for entry in
+                          (json.loads(line) for line in self.trace.read_text().splitlines())
+                          if entry['args'][0] == 'sandbox']
+        # A Python check is followed by a separate interpreter diagnostic.
+        # Find the declared check, without assuming it is the final call.
+        check_traces = [entry for entry in sandbox_traces
+                        if entry['args'][-len(check['command']):] == check['command']]
+        self.assertEqual(len(check_traces), 1, sandbox_traces)
+        trace = check_traces[0]
+        diagnostic_command = record['interpreter_diagnostic']['command']
+        diagnostic_traces = [entry for entry in sandbox_traces
+                             if entry['args'][-len(diagnostic_command):] == diagnostic_command]
+        self.assertEqual(len(diagnostic_traces), 1, sandbox_traces)
+        self.assertEqual(len(sandbox_traces), 2)
+        self.assertEqual(trace['args'][0], 'sandbox')
+        self.assertEqual(trace['cwd'], record['cwd'])
+        self.assertEqual(trace['args'][-len(check['command']):], check['command'])
+        self.assertEqual(trace['args'][trace['args'].index('--') + 1], sys.executable)
+        self.assertIn('permissions.harness.network.enabled=false', trace['args'])
+        self.assertIn('default_permissions="harness"', trace['args'])
+        self.assertEqual(record['environment']['mode'], 'edit')
+        permissions = json.loads((Path(result['artifact_paths']['run']) / 'permissions.json').read_text())['args']
+        configs = [v for i, a in enumerate(permissions) if a == '-c' for v in (a, permissions[i+1])]
+        self.assertNotEqual(trace['args'][1:trace['args'].index('--')], configs)
+        self.assertFalse(Path(record['temporary_dir']).exists())
+        self.cli('apply', job, '--reviewed-hash', self.review(job))
+        self.assertEqual((self.target / 'doc.txt').read_text(), 'changed\n')
+
+    def test_harness_check_failure_and_startup_error(self):
+        self.harness_check("import sys; print('bad'); sys.exit(3)")
+        for scenario in ('normal', 'sandbox_error', 'partial'):
+            with self.subTest(scenario=scenario):
+                self.doc['title'] = scenario
+                job = self.start(scenario)
+                result = self.wait(job)
+                self.assertEqual((result['state'], result['reason']), ('awaiting_continue', 'partial' if scenario == 'partial' else 'checks_failed'))
+                record = result['verification'][0]
+                self.assertFalse(record['passed'])
+                self.assertEqual(record['exit_code'], 125 if scenario == 'sandbox_error' else 3)
+                if scenario == 'sandbox_error':
+                    self.assertTrue(record['error'])
+                self.assertTrue(Path(result['artifact_paths']['bundle']).exists())
+                self.assertTrue(Path(record['stderr_path']).exists())
+                self.assertTrue((self.state / 'work' / job).exists())
+                self.cli('apply', job, '--reviewed-hash', self.review(job), expect=4)
+
+    def test_harness_check_timeout_reaps_group(self):
+        self.env['HARNESS_CHECK_TIMEOUT'] = '0.3'
+        self.harness_check("import subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); print(p.pid,flush=True); time.sleep(30)")
+        job = self.start()
+        result = self.wait(job)
+        record = result['verification'][0]
+        self.assertEqual(result['reason'], 'checks_failed')
+        self.assertFalse(record['passed'])
+        self.assertEqual(record['error'], 'timeout')
+        self.assertIsNone(h.proc_identity(int(Path(record['stdout_path']).read_text())))
+        self.cli('apply', job, '--reviewed-hash', self.review(job), expect=4)
+
+    def test_harness_check_research_rejected(self):
+        self.harness_check()
+        self.doc.update(mode='research', write_scope=[])
+        self.doc['empty_reasons']['write_scope'] = 'research'
+        path = self.base / 'research.json'
+        path.write_text(json.dumps(self.doc))
+        self.cli('start', '--instruction', str(path), expect=2)
+        self.assertFalse(self.trace.exists())
+
+    def test_harness_check_script_requires_interpreter(self):
+        self.harness_check(command=['check.sh'])
+        path = self.base / 'script-check.json'
+        path.write_text(json.dumps(self.doc))
+        result = self.cli('start', '--instruction', str(path), expect=2)
+        self.assertIn('해석기', result['reason'])
+        self.assertFalse(self.trace.exists())
+
+    def test_harness_check_partial_apply(self):
+        self.harness_check()
+        job = self.start('partial')
+        result = self.wait(job)
+        self.assertEqual(result['state'], 'awaiting_continue')
+        self.assertEqual(result['verification'][0]['change_hash'], result['change_hash'])
+        self.cli('apply', job, '--reviewed-hash', self.review(job))
+        self.assertFalse((self.state / 'work' / job).exists())
+
+    def test_harness_check_missing_failed_or_wrong_hash_rejected(self):
+        self.harness_check()
+        for corruption in ('missing', 'hash', 'failed'):
+            job = self.start()
+            self.wait(job)
+            fingerprint = self.review(job)
+            data = self.db_job(job)
+            if corruption == 'missing':
+                data['verification'] = []
+            elif corruption == 'hash':
+                data['verification'][0]['change_hash'] = 'wrong'
+            else:
+                data['verification'][0]['passed'] = False
+            with contextlib.closing(sqlite3.connect(self.state / 'harness.sqlite3')) as db:
+                db.execute('update jobs set data=? where job_id=?', (json.dumps(data), job))
+                db.commit()
+            self.cli('apply', job, '--reviewed-hash', fingerprint, expect=4)
+
+    def test_harness_checks_order_cwd_and_escape(self):
+        (self.target / 'sub').mkdir()
+        (self.target / 'sub/input.txt').write_text('input')
+        self.doc['read_scope'].append('sub')
+        self.harness_check("from pathlib import Path; print(Path('input.txt').read_text())", cwd='sub')
+        self.doc['checks'].append(dict(self.doc['checks'][0], id='second'))
+        job = self.start()
+        result = self.wait(job)
+        self.assertEqual([r['id'] for r in result['verification']], ['local', 'second'])
+        self.assertTrue(all(r['passed'] for r in result['verification']))
+        self.assertEqual(Path(result['verification'][0]['stdout_path']).read_text(), 'input\n')
+        self.doc['checks'][0]['cwd'] = '../escape'
+        path = self.base / 'escape.json'
+        path.write_text(json.dumps(self.doc))
+        self.cli('start', '--instruction', str(path), expect=4)
+
+    def test_new_start_does_not_store_work_baseline(self):
+        job=self.start()
+        self.assertEqual(self.wait(job)['state'],'review_ready')
+        data=self.db_job(job)
+        self.assertNotIn('work_baseline',list(data))
+        self.assertTrue(Path(data['baseline_path']).is_file())
+
     def test_normal_completion_and_immediate_cleanup(self):
         job = self.start()
         value = self.wait(job)
@@ -125,12 +360,12 @@ class HarnessTests(unittest.TestCase):
         self.assertTrue((Path(value['artifact_paths']['run']) / 'manifest.json').is_file())
         with contextlib.closing(sqlite3.connect(self.state / 'harness.sqlite3')) as db:
             tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
-        self.assertEqual(tables, {'jobs', 'runs'})
+            self.assertEqual(tables, {'jobs', 'runs', 'requests', 'ops', 'apply_attempts', 'meta', 'resources', 'instances', 'instance_meta', 'waiters', 'reconcile_cursor', 'reconcile_failures', 'remote_jobs', 'remote_requests', 'remote_fences'})
 
     def test_question_then_resume_exact_thread(self):
         job = self.start('question')
         first = self.wait(job)
-        self.assertEqual(first['state'], 'awaiting_resume', first)
+        self.assertEqual(first['state'], 'awaiting_input', first)
         self.assertTrue((self.state / 'work' / job / 'tree').is_dir())
         answer = self.base / 'answer.txt'
         answer.write_text('예, 진행합니다')
@@ -144,14 +379,15 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(args[args.index('resume') + 1], first['thread_id'])
         self.assertNotIn('-C', args)
         self.assertIn('cwd=' + json.dumps(records[-1]['cwd']), args)
-        self.assertEqual(records[-1]['prompt'], '예, 진행합니다')
+        self.assertTrue(records[-1]['prompt'].endswith('예, 진행합니다'))
+        self.assertIn('보고 v2', records[-1]['prompt'])
         self.assertFalse((self.state / 'work' / job).exists())
 
     def test_partial_review_apply_cleanup_and_resume_rejected(self):
         job = self.start('partial')
         result = self.wait(job)
-        self.assertEqual((result['state'], result['reason']), ('awaiting_resume', 'partial'))
-        self.assertEqual(result['questions'], [])
+        self.assertEqual((result['state'], result['reason']), ('awaiting_continue', 'partial'))
+        self.assertEqual(result['blocking_questions'], [])
         self.assertTrue(result['scope_check']['ok'])
         bundle = Path(result['artifact_paths']['bundle'])
         saved = bundle.read_bytes()
@@ -159,10 +395,10 @@ class HarnessTests(unittest.TestCase):
         self.cli('result', job, '--reviewed', 'wrong', expect=4)
         self.cli('apply', job, '--reviewed-hash', result['change_hash'], expect=4)
         fingerprint = self.review(job)
-        self.assertEqual(self.db_job(job)['state'], 'awaiting_resume')
+        self.assertEqual(self.db_job(job)['state'], 'awaiting_continue')
         applied = self.cli('apply', job, '--reviewed-hash', fingerprint)
         self.assertEqual(applied['state'], 'applied')
-        self.assertEqual(applied['cleanup'], {'ok': True, 'retained': False})
+        self.assertEqual(self.db_job(job)['cleanup'], {'ok': True, 'retained': False})
         self.assertEqual((self.target / 'doc.txt').read_text(), 'changed\n')
         self.assertFalse((self.state / 'work' / job).exists())
         self.assertEqual(bundle.read_bytes(), saved)
@@ -176,12 +412,13 @@ class HarnessTests(unittest.TestCase):
 
     def test_resume_reason_matches_report(self):
         for scenario, reason in (('partial', 'partial'), ('partial_blocked', 'partial'),
-                                 ('partial_extension', 'partial'), ('partial_question', 'questions'),
-                                 ('blocked', 'blockers'), ('extension', 'extension_request')):
+                                 ('partial_extension', 'partial'), ('partial_question', 'partial'),
+                                 ('blocked', 'blockers'), ('extension', 'partial')):
             with self.subTest(scenario=scenario):
+                self.doc['title'] = scenario
                 job = self.start(scenario)
                 result = self.wait(job)
-                self.assertEqual((result['state'], result['reason']), ('awaiting_resume', reason))
+                self.assertEqual((result['state'], result['reason']), ('awaiting_continue', reason))
                 self.cli('cancel', job, '--reason', 'release slot')
 
     def test_awaiting_resume_review_rejects_unsafe_bundle(self):
@@ -221,7 +458,7 @@ class HarnessTests(unittest.TestCase):
         fingerprint = self.review(job)
         result = self.cli('apply', job, '--reviewed-hash', fingerprint, expect=4)
         self.assertIn('필수 검증 미충족', result['reason'])
-        self.assertEqual(result['state'], 'awaiting_resume')
+        self.assertEqual(result['state'], 'awaiting_continue')
         self.assertTrue((self.state / 'work' / job / 'tree').is_dir())
         self.assertEqual((self.target / 'doc.txt').read_text(), 'original\n')
         evidence = self.base / 'evidence.json'
@@ -235,7 +472,7 @@ class HarnessTests(unittest.TestCase):
         self.env['HARNESS_IDLE_TIMEOUT'] = '0.25'
         job = self.start('idle')
         result = self.wait(job)
-        self.assertEqual(result['state'], 'awaiting_resume', result)
+        self.assertEqual(result['state'], 'awaiting_continue', result)
         self.assertEqual(result['reason'], 'idle_timeout')
         self.assertTrue(Path(result['artifact_paths']['bundle']).is_file())
         self.assertIsNone(h.proc_identity(self.db_run(job)['process']['pid']))
@@ -255,6 +492,8 @@ class HarnessTests(unittest.TestCase):
             time.sleep(0.02)
         child = int(child_file.read_text())
         result = self.cli('cancel', job, '--reason', '운영자 중지')
+        self.assertIn(result['state'], ('running', 'cancelled'))
+        result = self.wait(job)
         self.assertEqual(result['state'], 'cancelled')
         self.assertFalse((self.state / 'work' / job).exists())
         self.assertIsNone(h.proc_identity(run['process']['pid']))
@@ -263,27 +502,28 @@ class HarnessTests(unittest.TestCase):
 
     def test_usage_limit(self):
         result = self.wait(self.start('limit'))
-        self.assertEqual((result['state'], result['reason']), ('awaiting_resume', 'usage_limit'))
+        self.assertEqual((result['state'], result['reason']), ('awaiting_continue', 'usage_limit'))
 
     def test_503_structured_code_overrides_quota_text(self):
         result = self.wait(self.start('503'))
-        self.assertEqual((result['state'], result['reason']), ('awaiting_resume', 'transient_error'))
+        self.assertEqual((result['state'], result['reason']), ('awaiting_continue', 'transient_error'))
         self.assertEqual(h.classify_errors([], 'HTTP 503: quota gateway unavailable'), 'transient_error')
         self.assertFalse(h.is_usage_limit('1,429,000 tokens'))
 
     def test_bad_report(self):
         result = self.wait(self.start('bad_report'))
-        self.assertEqual(result['reason'], 'report_format_error', result)
-        self.assertEqual(result['state'], 'failed')
-        self.assertFalse((self.state / 'work' / result['job_id']).exists())
+        self.assertEqual((result['state'], result['reason']), ('awaiting_continue', 'report_contract'), result)
+        self.assertEqual(result['state'], 'awaiting_continue')
+        self.assertTrue((self.state / 'work' / result['job_id']).exists())
         self.assertEqual((Path(result['artifact_paths']['run']) / 'report.json').read_text(), '{broken')
 
     def test_completion_requires_all_three_evidence(self):
         for scenario in ('no_report', 'no_completed', 'bad_jsonl'):
             with self.subTest(scenario=scenario):
+                self.doc['title'] = scenario
                 result = self.wait(self.start(scenario))
-                self.assertEqual(result['state'], 'failed', result)
-                self.assertIn(result['reason'], ('missing_completion_evidence', 'jsonl_format_error'))
+                self.assertEqual(result['state'], 'awaiting_continue' if scenario == 'no_report' else 'failed', result)
+                self.assertIn(result['reason'], ('missing_completion_evidence', 'jsonl_format_error', 'report_contract'))
 
     def test_scope_violation_not_silently_filtered(self):
         job = self.start('scope')
@@ -303,7 +543,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual((self.target / 'doc.txt').read_text(), 'changed\n')
         self.cli('apply', job, '--reviewed-hash', fingerprint)
         (self.target / 'doc.txt').write_text('later')
-        self.cli('apply', job, '--reviewed-hash', fingerprint, expect=4)
+        self.cli('apply', job, '--reviewed-hash', fingerprint, '--request-id', uuid.uuid4().hex, expect=4)
 
     def test_git_dirty_and_untracked_apply_index_untouched(self):
         def git(*args):
@@ -398,7 +638,7 @@ class HarnessTests(unittest.TestCase):
                 target, doc = self.nested_file_target(use_git)
                 job = self.start('nested_question', doc)
                 first = self.wait(job)
-                self.assertEqual(first['state'], 'awaiting_resume', first)
+                self.assertEqual(first['state'], 'awaiting_input', first)
                 work = Path(self.db_job(job)['work_dir'])
                 # Reproduce an old awaiting_resume workspace with no prepared parents.
                 import shutil
@@ -506,41 +746,38 @@ class HarnessTests(unittest.TestCase):
         run = self.await_worker(job)
         os.kill(self.db_job(job)['supervisor']['pid'], signal.SIGKILL)
         self.cli('wait', job, '--timeout', '2', expect=1)
-        # A live worker is never mistaken for a reclaimable folder.
+        # Starting another job only wakes the collector; it cannot recover this run.
         self.doc['title'] = 'second'
         second = self.start()
-        self.wait(second)
-        self.assertTrue((self.state / 'work' / job).exists())
-        h.kill_recorded(run['process'])
-        for _ in range(100):
-            if not h.group_alive(run['process']):
-                break
-            time.sleep(0.02)
-        self.doc['title'] = 'third'
-        third = self.start()
-        self.wait(third)
-        self.assertFalse((self.state / 'work' / job).exists())
+        self.assertEqual(self.db_job(job)['state'],'running')
+        from tests.phase3_fixture import collect
+        with mock.patch.dict(os.environ,self.env,clear=True):
+            store=h.Store()
+            try: collect(store)
+            finally: store.db.close()
+        self.assertIsNone(h.proc_identity(run['process']['pid']))
         result = self.cli('result', job)
-        self.assertEqual(result['reason'], 'orphan_recovered')
+        self.assertEqual((result['state'],result['reason']),('awaiting_continue','supervisor_lost'))
         self.assertTrue(Path(result['artifact_paths']['bundle']).is_file())
+        self.assertTrue((self.state/'work'/job).exists())
+        self.cli('close',job,'--outcome','rejected','--note','회수 뒤 처분')
+        self.assertFalse((self.state/'work'/job).exists())
+        self.wait(second)
 
-    def test_queue_capacity_awaiting_resume_holds_slot(self):
+    def test_queue_capacity_awaiting_input_releases_slot(self):
         self.env['HARNESS_MAX_WORKERS'] = '1'
         first = self.start('question')
-        self.wait(first)
+        self.assertEqual(self.wait(first)['state'], 'awaiting_input')
         self.doc['title'] = 'second'
         second = self.start()
-        result = self.cli('wait', second, '--timeout', '0.2', expect=3)
-        self.assertEqual(result['state'], 'queued')
-        self.assertFalse((self.state / 'work' / second).exists())
-        self.cli('cancel', first, '--reason', 'release slot')
         self.assertEqual(self.wait(second)['state'], 'review_ready')
+        self.assertTrue((self.state / 'work' / first).exists())
 
     def test_duplicate_start_is_single_job_and_run(self):
         self.env['FAKE_CODEX_SCENARIO'] = 'idle'
         path = self.base / 'same.json'
         path.write_text(json.dumps(self.doc))
-        procs = [subprocess.Popen([sys.executable, str(ROOT / 'harness.py'), 'start', '--instruction', str(path)],
+        procs = [subprocess.Popen([sys.executable, str(ROOT / 'tests/run_session_fixture.py'), 'harness', 'start', '--instruction', str(path), '--request-id', uuid.uuid4().hex],
                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
         values = [json.loads(p.communicate(timeout=15)[0]) for p in procs]
         ids = {v['job_id'] for v in values}
@@ -597,8 +834,8 @@ class HarnessTests(unittest.TestCase):
                                        side_effect=lambda path: path in configs):
                     paths = h.config_paths(target)
                     names = h._configured_mcp_names(paths)
-                    args = h.permission_args(self.doc, target, self.base / 'report.json',
-                                             self.state, names)
+                    args = h.permission_args(self.doc, target, self.base / 'outputs',
+                                             self.state, names, Path('/private/tmp/codex-harness-policy-fixture'))
                 self.assertEqual([arg for arg in args if arg.startswith('mcp_servers.')], expected)
                 for path in ignored:
                     self.assertNotIn(path, paths)
@@ -609,7 +846,7 @@ class HarnessTests(unittest.TestCase):
         config.read_string('[worker]\n' + (ROOT / 'worker_home/config.toml').read_text())
         with mock.patch.dict(os.environ, self.env, clear=True):
             args = h.permission_args(self.doc, self.base / 'tree',
-                                     self.base / 'report.json', self.state, [])
+                                     self.base / 'outputs', self.state, [], Path('/private/tmp/codex-harness-policy-fixture'))
         self.assertIn('--ignore-user-config', args)
         overrides = dict(args[i + 1].split('=', 1) for i, arg in enumerate(args) if arg == '-c')
         disabled = {args[i + 1] for i, arg in enumerate(args) if arg == '--disable'}
@@ -645,7 +882,7 @@ class HarnessTests(unittest.TestCase):
         config.parent.mkdir()
         config.write_text('[mcp_servers.test_server]\ncommand="do-not-run"\n')
         self.doc.update(mode='research', write_scope=[])
-        self.doc['empty_reasons']['write_scope'] = '보고 파일만 허용'
+        self.doc['empty_reasons']['write_scope'] = '조사는 대상 파일을 쓰지 않는다. 보고는 마지막 답, 상세는 실행별 산출물 폴더'
         self.env.update(OPENAI_API_KEY='never-pass', AWS_SECRET_ACCESS_KEY='never-pass', SSH_AUTH_SOCK='never-pass', GIT_CONFIG_VALUE_8='never-pass')
         job = self.start()
         result = self.wait(job)
@@ -655,6 +892,7 @@ class HarnessTests(unittest.TestCase):
         args = record['args']
         self.assertIn('permissions.harness.extends=":read-only"', args)
         self.assertIn('permissions.harness.network.enabled=true', args)
+        self.assertIn('web_search="live"', args)
         self.assertIn('mcp_servers."test_server".enabled=false', args)
         for feature in h.DISABLED_FEATURES:
             self.assertIn(feature, args)
@@ -668,11 +906,12 @@ class HarnessTests(unittest.TestCase):
 
     def test_filesystem_defaults_scopes_and_edit_tmpdir(self):
         work = self.base / 'tree'
-        report = self.state / 'report.json'
+        outputs = self.state / 'jobs/job/run/outputs'
+        report = self.state / 'jobs/job/run/report.json'
         for mode in ('edit', 'research'):
             with mock.patch.dict(os.environ, self.env, clear=True):
                 ins = dict(self.doc, mode=mode, write_scope=['doc.txt'] if mode == 'edit' else [])
-                args = h.permission_args(ins, work, report, self.state, [])
+                args = h.permission_args(ins, work, outputs, self.state, [], Path('/private/tmp/codex-harness-policy-fixture'))
             settings = {}
             for i, arg in enumerate(args):
                 if arg == '-c':
@@ -687,21 +926,100 @@ class HarnessTests(unittest.TestCase):
                 self.assertNotIn(system, fs)
             self.assertEqual(fs[str(work)], 'read')
             self.assertEqual(fs[str(work / 'doc.txt')], 'write' if mode == 'edit' else 'read')
-            self.assertEqual(fs[str(report)], 'write')
+            # The CLI writes report.json from the final message; the worker must not.
+            self.assertNotIn(str(report), fs)
+            self.assertEqual(fs[str(outputs)], 'write')
             self.assertEqual(fs[str(ROOT / 'schemas/report.schema.json')], 'read')
             self.assertEqual(fs[str(self.target)], 'deny')
             self.assertEqual(fs[str(self.state)], 'deny')
             self.assertEqual(fs[str(Path.home() / '.ssh')], 'deny')
             self.assertEqual(fs[str(Path(self.env['HARNESS_WORKER_HOME']) / 'auth.json')], 'deny')
             self.assertEqual(fs[str(work / '.git')], 'deny')
-            expected_writes = {str(report)}
+            expected_writes = {str(outputs), '/private/tmp/codex-harness-policy-fixture'}
             if mode == 'edit':
                 expected_writes.update((str(work / 'doc.txt'), str(work / '.harness-tmp')))
                 self.assertEqual(fs[str(work / '.harness-tmp')], 'write')
-                self.assertEqual(settings['shell_environment_policy.set']['TMPDIR'], str(work / '.harness-tmp'))
+                self.assertEqual(settings['shell_environment_policy.set']['TMPDIR'], '/private/tmp/codex-harness-policy-fixture')
             self.assertEqual({path for path, access in fs.items() if access == 'write'}, expected_writes)
             self.assertEqual(settings['permissions.harness.extends'], ':read-only')
             self.assertEqual(settings['permissions.harness.network.enabled'], mode == 'research')
+            self.assertEqual(settings['web_search'], 'live' if mode == 'research' else 'disabled')
+
+    def test_detail_outputs_survive_final_report(self):
+        # Codex -o overwrites report.json with the final message, so details live in outputs.
+        self.doc.update(mode='research', write_scope=[])
+        self.doc['empty_reasons']['write_scope'] = '조사는 대상 파일을 쓰지 않는다. 보고는 마지막 답, 상세는 실행별 산출물 폴더'
+        job = self.start('detail_output')
+        result = self.wait(job)
+        self.assertEqual(result['state'], 'review_ready', result)
+        raw = Path(result['artifact_paths']['run'])
+        outputs = raw / 'outputs'
+        self.assertEqual(result['artifact_paths']['outputs'], str(outputs))
+        self.assertEqual(json.loads((outputs / 'detail.json').read_text())['findings'], ['상세'] * 100)
+        report = json.loads((Path(result['artifact_paths']['run']) / 'report.json').read_text())
+        self.assertEqual(report['summary'], '가짜 일꾼 보고')
+        self.assertEqual(report['findings'], [str(outputs / 'detail.json')])
+        facts = h.read_json(raw / 'execution.json')
+        detail = (outputs / 'detail.json').read_bytes()
+        self.assertEqual(facts['artifact_paths']['outputs'], str(outputs))
+        self.assertEqual(facts['outputs']['files'], [dict(path='detail.json', size=len(detail), sha256=h.digest(detail))])
+        self.assertEqual((facts['outputs']['file_count'], facts['outputs']['bytes']), (1, len(detail)))
+        self.assertEqual(h.read_json(raw / 'manifest.json')['outputs/detail.json'], h.digest(detail))
+        record = json.loads(self.trace.read_text().splitlines()[0])
+        self.assertIn(json.dumps(str(outputs), ensure_ascii=False), record['prompt'])
+        fs_arg = next(arg for arg in record['args'] if arg.startswith('permissions.harness.filesystem='))
+        fs = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', fs_arg.split('=', 1)[1]))
+        self.assertEqual(fs[str(outputs)], 'write')
+        self.assertNotIn(str(Path(result['artifact_paths']['run']) / 'report.json'), fs)
+
+    def test_resume_outputs_are_fresh_and_previous_outputs_read_only(self):
+        job = self.start('question')
+        first = self.wait(job)
+        previous = Path(first['artifact_paths']['outputs'])
+        (previous / 'keep.txt').write_text('previous')
+        answer = self.base / 'answer.txt'
+        answer.write_text('continue')
+        self.env['FAKE_CODEX_SCENARIO'] = 'detail_output'
+        self.cli('resume', job, '--input', str(answer))
+        result = self.wait(job)
+        current = Path(result['artifact_paths']['outputs'])
+        self.assertNotEqual(previous, current)
+        self.assertEqual(current, Path(result['artifact_paths']['run']) / 'outputs')
+        self.assertEqual((previous / 'keep.txt').read_text(), 'previous')
+        record = json.loads(self.trace.read_text().splitlines()[-1])
+        fs_arg = next(arg for arg in record['args'] if arg.startswith('permissions.harness.filesystem='))
+        fs = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', fs_arg.split('=', 1)[1]))
+        self.assertEqual((fs[str(previous)], fs[str(current)]), ('read', 'write'))
+        self.assertIn(str(previous), record['prompt'])
+        self.assertIn('읽기 전용', record['prompt'])
+
+    def test_outputs_manifest_survives_harness_checks(self):
+        self.harness_check()
+        job = self.start('detail_output')
+        result = self.wait(job)
+        self.assertEqual(result['state'], 'review_ready', result)
+        raw = Path(result['artifact_paths']['run'])
+        self.assertIn('outputs/detail.json', h.read_json(raw / 'manifest.json'))
+        self.assertTrue(result['cleanup']['ok'], result)
+        for record in (json.loads(line) for line in self.trace.read_text().splitlines()):
+            if record['args'][0] == 'sandbox':
+                fs_arg = next(arg for arg in record['args'] if arg.startswith('permissions.harness.filesystem='))
+                fs = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', fs_arg.split('=', 1)[1]))
+                self.assertNotIn(str(raw / 'outputs'), fs)
+
+    def test_outputs_violations_are_visible_as_report_errors(self):
+        for scenario, marker in (('outputs_bytes', '104857600'), ('outputs_files', '1000'),
+                                 ('outputs_link', 'link'), ('outputs_special', 'fifo')):
+            with self.subTest(scenario=scenario):
+                # Distinct instructions prevent live-job deduplication between scenarios.
+                job = self.start(scenario, dict(self.doc, title=self.doc['title'] + ' ' + scenario))
+                result = self.wait(job)
+                self.assertEqual((result['state'], result['reason']), ('awaiting_continue', 'report_contract'), result)
+                self.assertIn(marker, '\n'.join(result['report_errors']))
+                raw = Path(result['artifact_paths']['run'])
+                facts = h.read_json(raw / 'execution.json')
+                self.assertEqual(facts['outputs']['violations'], result['report_errors'])
+                self.assertTrue(any((raw / 'outputs').iterdir()))
 
     def test_filesystem_has_no_globs(self):
         for work in (self.base / 'tree', self.base / 'another tree'):
@@ -709,7 +1027,7 @@ class HarnessTests(unittest.TestCase):
                 with self.subTest(work=work, mode=mode), \
                      mock.patch.dict(os.environ, self.env, clear=True):
                     ins = dict(self.doc, mode=mode, write_scope=['doc.txt'] if mode == 'edit' else [])
-                    args = h.permission_args(ins, work, self.state / 'report.json', self.state, [])
+                    args = h.permission_args(ins, work, self.state / 'jobs/job/run/outputs', self.state, [], Path('/private/tmp/codex-harness-policy-fixture'))
                     fs_arg = next(arg for arg in args if arg.startswith('permissions.harness.filesystem='))
                     fs = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', fs_arg.split('=', 1)[1]))
                     globs = {path: access for path, access in fs.items() if '*' in path}
@@ -727,23 +1045,22 @@ class HarnessTests(unittest.TestCase):
                     with self.assertRaisesRegex(h.HarnessError, '비밀/메타데이터 범위 거부'):
                         h.instruction(path)
 
-    def test_copy_excludes_secrets_and_rejects_secret_in_directory_scope(self):
+    def test_copy_excludes_secrets_in_directory_scope(self):
         for name in ('.env', 'server.key', 'config/server.pem'):
             path = self.target / name
             path.parent.mkdir(exist_ok=True)
             path.write_text('FAKE_SECRET_COPY_SENTINEL')
         job_id = self.start('question')
-        self.assertEqual(self.wait(job_id)['state'], 'awaiting_resume')
+        self.assertEqual(self.wait(job_id)['state'], 'awaiting_input')
         work = Path(self.db_job(job_id)['work_dir'])
         self.assertTrue((work / 'doc.txt').is_file())
         for name in ('.env', 'server.key', 'config/server.pem'):
             self.assertFalse((work / name).exists())
-        job = {'instruction': dict(self.doc, read_scope=['config']),
-               'target_identity': h.directory_identity(self.target)}
-        store = mock.Mock()
-        with self.assertRaisesRegex(h.HarnessError, '범위에 비밀/링크/특별 파일'):
-            h.prepare(store, job)
-        store.patch.assert_not_called()
+        job_id = self.start('question', doc=dict(self.doc, read_scope=['config']))
+        result = self.wait(job_id)
+        self.assertEqual(result['state'], 'awaiting_input')
+        self.assertEqual(result['excluded_secrets'], ['config/server.pem'])
+        self.assertFalse((Path(self.db_job(job_id)['work_dir']) / 'config/server.pem').exists())
 
     def test_worker_created_secrets_excluded_from_bundle_and_apply(self):
         names = ('.env', '.env.local', 'nested/server.key', 'nested/server.pem',
@@ -846,7 +1163,7 @@ class HarnessTests(unittest.TestCase):
             path.write_text(json.dumps(doc))
             self.cli('start', '--instruction', str(path), expect=4)
 
-    def test_apply_rolls_back_only_our_changes(self):
+    def test_apply_completion_failure_preserves_changes_for_collector(self):
         (self.target / 'new.txt').write_text('keep')
         self.doc['write_scope'] = ['doc.txt', 'new.txt']
         job = self.start()
@@ -860,10 +1177,13 @@ class HarnessTests(unittest.TestCase):
                     raise OSError('injected DB write failure')
                 return real_patch(job_id, **values)
             with mock.patch.object(store, 'patch', side_effect=fail_db):
-                with self.assertRaises(h.HarnessError):
+                with self.assertRaises(OSError):
                     h.apply_job(store, job, fingerprint, None)
+            with mock.patch.object(h.lc, 'alive', return_value=False):
+                h.apply_v2.reconcile_job(store, job)
+            self.assertEqual(store.get(job)['state'], 'applied')
             store.db.close()
-        self.assertEqual((self.target / 'doc.txt').read_text(), 'original\n')
+        self.assertEqual((self.target / 'doc.txt').read_text(), 'changed\n')
         self.assertEqual((self.target / 'new.txt').read_text(), 'keep')
 
     def test_apply_does_not_rollback_external_change(self):
@@ -879,9 +1199,12 @@ class HarnessTests(unittest.TestCase):
                     raise OSError('injected concurrent write')
                 return real_patch(job_id, **values)
             with mock.patch.object(store, 'patch', side_effect=fail_db):
-                with self.assertRaises(h.HarnessError):
+                with self.assertRaises(OSError):
                     h.apply_job(store, job, fingerprint, None)
-            self.assertEqual(store.get(job)['apply_result']['rollback_failed'], ['doc.txt'])
+            with mock.patch.object(h.lc, 'alive', return_value=False):
+                h.apply_v2.reconcile_job(store, job)
+            self.assertEqual(store.get(job)['state'], 'apply_interrupted')
+            self.assertEqual(store.get(job)['apply_result']['conflicts'], ['doc.txt'])
             store.db.close()
         self.assertEqual((self.target / 'doc.txt').read_text(), 'external')
 
@@ -893,7 +1216,7 @@ class HarnessTests(unittest.TestCase):
         outside = self.base / 'outside.txt'
         outside.write_text('do not touch')
         (self.target / 'doc.txt').symlink_to(outside)
-        self.cli('apply', job, '--reviewed-hash', fingerprint, expect=4)
+        self.cli('apply', job, '--reviewed-hash', fingerprint, expect=2)
         self.assertEqual(outside.read_text(), 'do not touch')
 
     def test_resume_rejects_changed_contract(self):
@@ -940,8 +1263,9 @@ class HarnessTests(unittest.TestCase):
 
     def test_dead_queued_supervisor_does_not_block_fifo(self):
         self.env['HARNESS_MAX_WORKERS'] = '1'
-        first = self.start('question')
-        self.wait(first)
+        self.env['HARNESS_IDLE_TIMEOUT'] = '15'
+        first = self.start('idle')
+        self.await_worker(first)
         self.doc['title'] = 'dead queued'
         second = self.start()
         self.cli('wait', second, '--timeout', '0.15', expect=3)
@@ -952,12 +1276,13 @@ class HarnessTests(unittest.TestCase):
         self.doc['title'] = 'next queued'
         third = self.start()
         self.assertEqual(self.wait(third)['state'], 'review_ready')
-        self.assertEqual(self.cli('result', second)['reason'], 'orphan_recovered')
+        self.assertEqual(self.wait(second)['state'], 'review_ready')
 
     def test_queued_cancel_is_transactional(self):
         self.env['HARNESS_MAX_WORKERS'] = '1'
-        first = self.start('question')
-        self.wait(first)
+        self.env['HARNESS_IDLE_TIMEOUT'] = '15'
+        first = self.start('idle')
+        self.await_worker(first)
         self.doc['title'] = 'cancel queued'
         queued = self.start()
         with mock.patch.dict(os.environ, self.env, clear=True):
@@ -978,7 +1303,7 @@ class HarnessTests(unittest.TestCase):
         self.doc['empty_reasons']['write_scope'] = 'report only'
         job = self.start('question')
         first = self.wait(job)
-        self.assertEqual(first['state'], 'awaiting_resume')
+        self.assertEqual(first['state'], 'awaiting_input')
         answer = self.base / 'answer.txt'
         answer.write_text('계속 조사')
         self.cli('resume', job, '--input', str(answer))
@@ -988,6 +1313,7 @@ class HarnessTests(unittest.TestCase):
         for record in records:
             self.assertIn('permissions.harness.extends=":read-only"', record['args'])
             self.assertIn('permissions.harness.network.enabled=true', record['args'])
+            self.assertIn('web_search="live"', record['args'])
         self.assertEqual((self.target / 'doc.txt').read_text(), 'original\n')
 
     def test_resume_missing_workspace_is_explicit_failure(self):
@@ -1001,7 +1327,7 @@ class HarnessTests(unittest.TestCase):
         result = self.cli('resume', job, '--input', str(answer), expect=2)
         self.assertEqual(result['state'], 'failed')
         self.assertEqual(Path(value['artifact_paths']['bundle']).read_bytes(), bundle)
-        self.assertFalse((self.state / 'work' / job).exists())
+        self.assertFalse((self.state / 'work' / job / 'tree').exists())
 
     def test_setup_script_static_only_not_executed(self):
         # Real execution (including --dry-run) is opt-in.

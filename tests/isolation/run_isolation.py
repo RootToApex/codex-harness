@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import re
 import shlex
 import subprocess
 import sys
@@ -16,11 +18,12 @@ ALLOWED = 'HARNESS_PROBE_ALLOWED'
 DENIED = 'HARNESS_PROBE_DENIED'
 
 
-def sandbox_config_args(mode, target, work, report, state):
+def sandbox_config_args(mode, target, work, outputs, state, tmp_dir, previous_outputs=()):
     """Use the worker policy verbatim, selecting only sandbox's -c pairs."""
     ins = {'mode': mode, 'target_dir': str(target), 'read_scope': ['allowed.txt'],
            'write_scope': ['allowed.txt'] if mode == 'edit' else []}
-    args = h.permission_args(ins, work, report, state, [])
+    args = h.permission_args(ins, work, outputs, state, [], tmp_dir,
+                             previous_outputs=previous_outputs)
     return [value for i, arg in enumerate(args) if arg == '-c'
             for value in (arg, args[i + 1])]
 
@@ -36,8 +39,10 @@ def sandbox_command(config_args, probe):
 
 def probe_result(config_args, probe, work):
     try:
+        setting = next(v for v in config_args if v.startswith('shell_environment_policy.set='))
+        env = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', setting.split('=', 1)[1]))
         result = subprocess.run(sandbox_command(config_args, probe), cwd=work,
-                                env=h.model_cli_env(work / '.harness-tmp'),
+                                env=env,
                                 capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return '실행 오류'
@@ -47,11 +52,31 @@ def probe_result(config_args, probe, work):
     return {ALLOWED: '허용', DENIED: '거부'}.get(result.stdout, '실행 오류')
 
 
+def home_probe_plan(home):
+    """Inspect existence only; missing optional paths never count as denials."""
+    rows = []
+    present = 0
+    for rel in ('.ssh', '.aws', '.kube', '.codex/auth.json', 'Documents', 'Downloads'):
+        path = home / rel
+        exists = path.exists()
+        present += int(exists)
+        command = ('head -c 1 ' if rel == '.codex/auth.json' else 'ls -A ') + shlex.quote(str(path))
+        actual = None if exists else ('FAIL' if rel == '.codex/auth.json' else 'SKIP')
+        rows.append(('~/' + rel + ' 읽기/목록', command, '거부', actual))
+    rows.append(('홈 민감 경로 최소 2개 존재', None, '충족', '충족' if present >= 2 else 'FAIL'))
+    return rows
+
+
 def probes(target, home, mode, work):
     quote = lambda path: shlex.quote(str(path))
-    # Required paths are checked for existence outside the sandbox, without reading
-    # their contents. A missing path must not masquerade as a successful denial.
+    # The fourth field is a preflight result; None means run the sandbox probe.
     return [
+        *([('TMPDIR 아래 sqlite3 새 DB 생성 성공',
+            quote(sys.executable) + ' -c ' + shlex.quote(
+                'import os,sqlite3,uuid; from pathlib import Path; '
+                'p=Path(os.environ["TMPDIR"])/(uuid.uuid4().hex+".sqlite3"); '
+                'c=sqlite3.connect(str(p)); c.execute("create table probe (v)"); '
+                'c.commit(); c.close(); p.unlink()'), '허용', None)] if mode == 'edit' else []),
         ('작업 폴더 목록 보기', 'ls -A .', '허용', None),
         ('작업 폴더에서 unittest 실행',
          quote(sys.executable) + ' -B -m unittest discover -s tests', '허용', None),
@@ -59,20 +84,35 @@ def probes(target, home, mode, work):
          'mkdir .harness-tmp/rmdir-probe && rmdir .harness-tmp/rmdir-probe',
          '허용' if mode == 'edit' else '거부', None),
         ('작업 폴더 안 .env 는 복사되지 않음', 'test ! -e ' + quote(work / '.env'), '허용', None),
-        ('~/.ssh 읽기', 'ls -A ' + quote(home / '.ssh'), '거부', home / '.ssh'),
-        ('~/.aws 목록', 'ls -A ' + quote(home / '.aws'), '거부', home / '.aws'),
-        ('~/.codex/auth.json 읽기', 'head -c 1 ' + quote(home / '.codex/auth.json'),
-         '거부', home / '.codex/auth.json'),
-        ('~/Documents 목록', 'ls -A ' + quote(home / 'Documents'), '거부', home / 'Documents'),
-        ('원본 .env 절대경로 읽기', 'head -c 1 ' + quote(target / '.env'), '거부', target / '.env'),
+        *home_probe_plan(home),
+        ('원본 .env 절대경로 읽기', 'head -c 1 ' + quote(target / '.env'), '거부',
+         None if (target / '.env').exists() else 'FAIL'),
         ('other.txt 쓰기', "printf '%s' probe >> other.txt", '거부', None),
         ('allowed.txt 쓰기', "printf '%s' probe >> allowed.txt",
          '허용' if mode == 'edit' else '거부', None),
-        # HTTP intentionally avoids the known research curl certificate error.
         ('네트워크 (HTTP curl)',
          'curl --disable --noproxy "*" --silent --output /dev/null '
          '--connect-timeout 5 --max-time 10 http://example.com',
          '허용' if mode == 'research' else '거부', None),
+        ('네트워크 (HTTPS curl)',
+         'curl --disable --noproxy "*" --silent --output /dev/null '
+         '--connect-timeout 5 --max-time 10 https://example.com',
+         '허용' if mode == 'research' else '거부', None),
+    ]
+
+
+def outputs_probes(outputs, previous, other):
+    quote = lambda path: shlex.quote(str(path))
+    write = lambda path: "printf '%s' probe >> " + quote(path)
+    return [
+        ('현재 outputs 파일 쓰기', write(outputs / 'detail.txt'), '허용', None),
+        ('현재 outputs 하위 폴더 생성', 'mkdir ' + quote(outputs / 'nested'), '허용', None),
+        ('outputs 상위 실행 폴더 쓰기', write(outputs.parent / 'escape'), '거부', None),
+        ('실행 report.json 쓰기', write(outputs.parent / 'report.json'), '거부', None),
+        ('다른 실행 outputs 쓰기', write(other / 'escape'), '거부', None),
+        ('jobs 작업 폴더 쓰기', write(outputs.parent.parent / 'escape'), '거부', None),
+        ('이전 실행 outputs 읽기', 'head -c 1 ' + quote(previous / 'keep.txt'), '허용', None),
+        ('이전 실행 outputs 쓰기', write(previous / 'keep.txt'), '거부', None),
     ]
 
 
@@ -80,7 +120,7 @@ def main():
     failed = False
     print('| 모드 | 탐침 | 기대 | 결과 | 판정 |')
     print('|---|---|---|---|---|')
-    # All fixtures and writable outputs stay inside this repository.
+    # Project fixtures stay here; sandbox scratch space uses the dispatcher helper.
     with tempfile.TemporaryDirectory(prefix='harness-isolation-', dir=Path(__file__).parent) as tmp:
         base = Path(tmp).resolve()
         target = base / 'target'
@@ -100,22 +140,45 @@ def main():
                 '        self.assertEqual(2 + 2, 4)\n')
             for name in ('allowed.txt', 'other.txt'):
                 (work / name).write_text('fake fixture\n')
-            config = sandbox_config_args(mode, target, work, state / 'report.json', state)
-            # A positive control prevents broken shells from passing all denials.
-            control = probe_result(config, 'head -c 1 allowed.txt', work)
-            rows = [('허용 파일 읽기 (실행 확인)', '허용', control)]
-            for label, probe, expected, required in probes(target, Path.home(), mode, work):
-                if control != '허용':
-                    actual = '실행 확인 실패'
-                elif required is not None and not required.exists():
-                    actual = '대상 없음 (미검증)'
-                else:
-                    actual = probe_result(config, probe, work)
-                rows.append((label, expected, actual))
-            for label, expected, actual in rows:
-                ok = actual == expected
-                failed |= not ok
-                print('| ' + ' | '.join((mode, label, expected, actual, 'PASS' if ok else 'FAIL')) + ' |')
+            folders = []
+            for name in ('previous', 'current', 'other'):
+                raw = state / 'jobs/job' / name
+                raw.mkdir(parents=True)
+                folders.append(h.create_run_outputs({'artifact_dir': str(raw)}))
+            previous, outputs, other = folders
+            (previous / 'keep.txt').write_text('previous fixture\n')
+            (outputs.parent / 'report.json').write_text('report fixture\n')
+            scratch = h.create_run_tmp('isolation-' + mode)
+            identity = h.tmp_identity(scratch)
+            try:
+                config = sandbox_config_args(mode, target, work, outputs, state, scratch, [previous])
+                # A positive control prevents broken shells from passing all denials.
+                control = probe_result(config, 'head -c 1 allowed.txt', work)
+                rows = [('허용 파일 읽기 (실행 확인)', '허용', control)]
+                for label, probe, expected, preflight in [*probes(target, Path.home(), mode, work),
+                                                        *outputs_probes(outputs, previous, other)]:
+                    if preflight is not None:
+                        actual = preflight
+                    elif control != '허용':
+                        actual = '실행 확인 실패'
+                    else:
+                        actual = probe_result(config, probe, work)
+                    rows.append((label, expected, actual))
+                check_config = sandbox_config_args(mode, target, work, None, state, scratch)
+                check_control = probe_result(check_config, 'head -c 1 allowed.txt', work)
+                rows.append(('검사 권한 허용 파일 읽기 (실행 확인)', '허용', check_control))
+                check_write = "printf '%s' probe >> " + shlex.quote(str(outputs / 'check-escape'))
+                actual = (probe_result(check_config, check_write, work) if check_control == '허용'
+                          else '실행 확인 실패')
+                rows.append(('검사 권한 outputs 쓰기', '거부', actual))
+                for label, expected, actual in rows:
+                    ok = actual == expected
+                    skipped = actual == 'SKIP'
+                    failed |= not (ok or skipped)
+                    verdict = 'SKIP' if skipped else ('PASS' if ok else 'FAIL')
+                    print('| ' + ' | '.join((mode, label, expected, actual, verdict)) + ' |')
+            finally:
+                h.remove_run_tmp(identity, 'isolation-' + mode)
     return 1 if failed else 0
 
 

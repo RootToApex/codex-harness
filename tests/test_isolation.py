@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import sys
 import tempfile
@@ -32,23 +33,25 @@ class IsolationArgumentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='harness-test-', dir=ROOT / 'tests') as tmp:
             base = Path(tmp)
             target, work, state = base / 'target', base / 'state/work/tree', base / 'state'
-            report = state / 'report.json'
+            outputs = state / 'jobs/job/current/outputs'
             env = {'HARNESS_WORKER_HOME': str(base / 'worker')}
             with mock.patch.dict(os.environ, env), mock.patch('subprocess.run') as run:
                 for mode in ('edit', 'research'):
                     with self.subTest(mode=mode):
                         ins = {'mode': mode, 'target_dir': str(target), 'read_scope': ['allowed.txt'],
                                'write_scope': ['allowed.txt'] if mode == 'edit' else []}
-                        worker = h.permission_args(ins, work, report, state, [])
+                        worker = h.permission_args(ins, work, outputs, state, [], Path('/private/tmp/codex-harness-policy-fixture'))
                         expected = []
                         for i, arg in enumerate(worker):
                             if arg == '-c':
                                 expected.extend(['-c', worker[i + 1]])
-                        args = isolation.sandbox_config_args(mode, target, work, report, state)
+                        args = isolation.sandbox_config_args(mode, target, work, outputs, state, Path('/private/tmp/codex-harness-policy-fixture'))
                         self.assertEqual(args, expected)
                         self.assertIn('permissions.harness.extends=' + json.dumps(':read-only'), args)
-                        self.assertIn('permissions.harness.network.enabled=' + (
-                            'false' if mode == 'edit' else 'true'), args)
+                        network = 'true' if mode == 'research' else 'false'
+                        self.assertIn('permissions.harness.network.enabled=' + network, args)
+                        web_search = 'live' if mode == 'research' else 'disabled'
+                        self.assertIn('web_search=' + json.dumps(web_search), args)
                         self.assertNotIn('--disable', args)
                         self.assertNotIn('--ignore-user-config', args)
                 run.assert_not_called()
@@ -68,6 +71,30 @@ class IsolationArgumentTests(unittest.TestCase):
                     self.assertIn(' -B -m unittest discover -s tests', command)
                     self.assertEqual((expected, required), ('허용', None))
                     self.assertEqual(probes['other.txt 쓰기'][1], '거부')
+                    self.assertEqual(probes['네트워크 (HTTP curl)'][1],
+                                     '허용' if mode == 'research' else '거부')
+                    if mode == 'edit':
+                        command, expected, required = probes['TMPDIR 아래 sqlite3 새 DB 생성 성공']
+                        self.assertIn('sqlite3.connect', command)
+                        self.assertIn('TMPDIR', command)
+                        self.assertEqual((expected, required), ('허용', None))
+            run.assert_not_called()
+
+    def test_https_probe_expectations_without_executing(self):
+        target = ROOT / 'tests/unused-target'
+        work = ROOT / 'tests/unused work'
+        with mock.patch.object(isolation, 'home_probe_plan', return_value=[]), \
+             mock.patch('subprocess.run') as run:
+            for mode in ('edit', 'research'):
+                with self.subTest(mode=mode):
+                    probes = isolation.probes(target, ROOT, mode, work)
+                    labels = [label for label, _, _, _ in probes]
+                    index = labels.index('네트워크 (HTTP curl)') + 1
+                    self.assertEqual(probes[index], (
+                        '네트워크 (HTTPS curl)',
+                        'curl --disable --noproxy "*" --silent --output /dev/null '
+                        '--connect-timeout 5 --max-time 10 https://example.com',
+                        '허용' if mode == 'research' else '거부', None))
             run.assert_not_called()
 
     def test_directory_cleanup_and_work_env_probes_without_executing(self):
@@ -102,14 +129,45 @@ class IsolationArgumentTests(unittest.TestCase):
             mode = work.parents[2].name
             expected = {probe: expected for _, probe, expected, _ in
                         isolation.probes(work.parents[3] / 'target', Path.home(), mode, work)}
+            raw = work.parents[1] / 'jobs/job'
+            outputs = raw / 'current/outputs'
+            for path in (outputs, raw / 'previous/outputs', raw / 'other/outputs'):
+                self.assertTrue(path.is_dir())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            expected.update({probe: expected for _, probe, expected, _ in
+                             isolation.outputs_probes(outputs, raw / 'previous/outputs', raw / 'other/outputs')})
+            expected["printf '%s' probe >> " + shlex.quote(str(outputs / 'check-escape'))] = '거부'
             return expected[command]
 
-        with mock.patch.object(isolation, 'probe_result', side_effect=check_probe), \
+        with mock.patch.dict(os.environ, HARNESS_TMP_BASE=str(ROOT / 'tests')), \
+             mock.patch.object(isolation, 'probe_result', side_effect=check_probe), \
              mock.patch('subprocess.run') as run, \
              contextlib.redirect_stdout(io.StringIO()):
             isolation.main()
         self.assertEqual(checked_modes, ['edit', 'research'])
         run.assert_not_called()
+
+    def test_outputs_boundary_probes_and_check_policy_without_execution(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'tests') as tmp, mock.patch('subprocess.run') as run:
+            state = Path(tmp) / 'state'
+            current = state / 'jobs/job/current/outputs'
+            previous = state / 'jobs/job/previous/outputs'
+            other = state / 'jobs/job/other/outputs'
+            probes = isolation.outputs_probes(current, previous, other)
+            self.assertEqual(len(probes), 8)
+            self.assertEqual([expected for _, _, expected, _ in probes],
+                             ['허용', '허용', '거부', '거부', '거부', '거부', '허용', '거부'])
+            for mode in ('edit', 'research'):
+                args = isolation.sandbox_config_args(mode, state / 'target', state / 'work',
+                                                      current, state, state / 'tmp', [previous])
+                fs_arg = next(a for a in args if a.startswith('permissions.harness.filesystem='))
+                fs = json.loads(re.sub(r'("(?:[^"\\]|\\.)*")=', r'\1:', fs_arg.split('=', 1)[1]))
+                self.assertEqual((fs[str(current)], fs[str(previous)]), ('write', 'read'))
+                self.assertNotIn(str(other), fs)
+                args = isolation.sandbox_config_args(mode, state / 'target', state / 'work',
+                                                      None, state, state / 'tmp')
+                self.assertFalse(any(str(current) in a or str(previous) in a for a in args))
+            run.assert_not_called()
 
     def test_command_honors_codex_override_without_executing(self):
         command = [sys.executable, str(ROOT / 'tests/fake_codex.py')]
