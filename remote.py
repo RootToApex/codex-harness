@@ -1,6 +1,5 @@
 """Remote ledger and SSH transport. Responsibility lives only in this ledger."""
 import base64
-import contextlib
 import json
 import os
 from pathlib import Path
