@@ -147,6 +147,7 @@ class SnapshotTests(unittest.TestCase):
     def capture_consumers(self, sid, cwd, fallback):
         fingerprint = self.root / 'prompt-fingerprints' / (sid + '.sha256')
         fingerprint.unlink(missing_ok=True)
+        (self.root / 'stop-fingerprints' / (sid + '.json')).unlink(missing_ok=True)
         who = dict(instance='1', host='synthetic', boot='boot', pid=1, start=1,
                    session_id=sid, cwd=cwd)
         payload = json.dumps({'session_id': sid, 'cwd': cwd})

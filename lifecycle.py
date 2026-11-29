@@ -21,6 +21,7 @@ import uuid
 from multiprocessing import resource_tracker, shared_memory
 
 TERMINAL = {'applied', 'closed', 'cancelled'}
+STOP_REPEAT_SECONDS = 1800
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS instance_meta (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL);
 INSERT OR IGNORE INTO instance_meta VALUES(1,0);
@@ -616,6 +617,33 @@ def writable(root):
         db.close()
 
 
+def _should_block_stop(root, sid, blocked):
+    path = Path(root) / 'stop-fingerprints' / (session_id(sid) + '.json')
+    pairs = sorted((item['job_id'], item['state']) for item in blocked)
+    fingerprint = hashlib.sha256(json.dumps(pairs).encode('utf-8')).hexdigest()
+    now = time.time()
+    try:
+        try:
+            previous = json.loads(path.read_text())
+        except (OSError, ValueError, RecursionError):
+            previous = {}
+        if isinstance(previous, dict) and previous.get('fingerprint') == fingerprint:
+            blocked_at = previous.get('blocked_at')
+            if type(blocked_at) in (int, float) and now - STOP_REPEAT_SECONDS < blocked_at <= now:
+                return False
+
+        path.parent.mkdir(exist_ok=True)
+        temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+        try:
+            temp.write_text(json.dumps(dict(fingerprint=fingerprint, blocked_at=now)))
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    except (OSError, HookDeadline):
+        pass  # An unavailable fingerprint record must not suppress a block.
+    return True
+
+
 def stop(root, sid):
     value, view = load_obligations(root, sid)
     if view is None:
@@ -642,7 +670,7 @@ def stop(root, sid):
         elif item['state'] not in ('running', 'queued') or item['job_id'] not in waiting:
             blocked.append(item)
     result = {}
-    if blocked:
+    if blocked and _should_block_stop(root, sid, blocked):
         result.update(decision='block', reason=describe(blocked, markers))
     if failed:
         result['systemMessage'] = '저장소 문제로 처분 3회 실패 — 사용자 확인 필요\n' + describe(failed, markers)

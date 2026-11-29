@@ -177,6 +177,7 @@ class LedgerTests(unittest.TestCase):
         generation = self.store.db.execute('SELECT generation FROM meta').fetchone()[0]
         self.assertEqual(lc.stop(self.root, self.sid)['decision'], 'block')
         self.assertEqual(self.store.db.execute('SELECT generation FROM meta').fetchone()[0], generation)
+        (self.root / 'stop-fingerprints' / (self.sid + '.json')).unlink()
         with mock.patch.object(lc.os, 'statvfs', return_value=mock.Mock(f_bavail=1, f_frsize=4096)):
             self.assertNotIn('decision', lc.stop(self.root, self.sid))
         self.store.db.execute('BEGIN IMMEDIATE')
@@ -194,10 +195,13 @@ class LedgerTests(unittest.TestCase):
 
     def test_shared_memory_three_failures_and_conditional_clear(self):
         job = self.job(); jid = job['job_id']
+        fingerprint_path = self.root / 'stop-fingerprints' / (self.sid + '.json')
         for count in (1,2,3):
             self.markers.update(jid, failed_at=count*10)
             result = lc.stop(self.root, self.sid)
             self.assertEqual('decision' in result, count < 3)
+            if count < 3:
+                fingerprint_path.unlink()
         self.assertIn('사용자 확인', result['systemMessage'])
         self.markers.update('different-job', commit=100)
         self.markers.update(jid, commit=20)
@@ -538,6 +542,109 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(h.main(['start','--instruction','unused','--request-id','identity']),2)
         store.assert_not_called()
         self.assertNotIn('storage_error',json.loads(out.getvalue()))
+
+
+class StopFingerprintTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.items = []
+        self.view = dict(ops=[], instances=[], waiters=[])
+        self.now = 10000
+        for patch in (mock.patch.object(lc, 'load_obligations', return_value=(dict(obligations=self.items), self.view)),
+                      mock.patch.object(lc, 'writable'), mock.patch.object(lc, 'marker_values', return_value={}),
+                      mock.patch.object(lc.time, 'time', side_effect=lambda: self.now)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.path = self.root / 'stop-fingerprints' / 'session.json'
+        self.add_job('first')
+
+    def add_job(self, jid):
+        self.items.append(dict(job_id=jid, state='review_ready', category='내 작업', title='시험',
+                               responsible=dict(kind='session', id='session')))
+
+    def test_same_list_is_silent_even_if_order_and_title_change(self):
+        self.add_job('second')
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        record = self.path.read_text()
+        self.items.reverse()
+        self.items[0]['title'] = '새 제목'
+        self.now += 1
+        self.assertEqual(lc.stop(self.root, 'session'), {})
+        self.assertEqual(self.path.read_text(), record)
+
+    def test_empty_list_leaves_record_alone(self):
+        item = self.items.pop()
+        self.assertEqual(lc.stop(self.root, 'session'), {})
+        self.assertFalse(self.path.parent.exists())
+        self.items.append(item)
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        record = self.path.read_text()
+        self.items.clear()
+        self.assertEqual(lc.stop(self.root, 'session'), {})
+        self.assertEqual(self.path.read_text(), record)
+
+    def test_add_delete_and_state_changes_block_again(self):
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        self.add_job('second')
+        self.assertIn('second', lc.stop(self.root, 'session')['reason'])
+        self.items.pop()
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        self.items[0]['state'] = 'failed'
+        self.assertIn('failed', lc.stop(self.root, 'session')['reason'])
+
+    def test_blocks_again_at_thirty_minutes(self):
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        self.now += 1799
+        self.assertEqual(lc.stop(self.root, 'session'), {})
+        self.now += 1
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        self.assertEqual(lc.stop(self.root, 'session'), {})
+
+    def test_future_record_blocks_again(self):
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        self.now -= 1
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        self.assertEqual(lc.stop(self.root, 'session'), {})
+
+    def test_invalid_record_blocks_again(self):
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        record = json.loads(self.path.read_text())
+        for invalid in ('{', '[]', json.dumps(dict(record, blocked_at=str(self.now)))):
+            with self.subTest(invalid=invalid):
+                self.path.write_text(invalid)
+                self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+                self.assertEqual(lc.stop(self.root, 'session'), {})
+
+    def test_unreadable_record_blocks_again(self):
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        with mock.patch.object(Path, 'read_text', side_effect=PermissionError('unreadable')):
+            self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        self.assertEqual(lc.stop(self.root, 'session'), {})
+
+    def test_sessions_keep_independent_records(self):
+        self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+        self.items[0]['responsible']['id'] = 'other'
+        self.assertEqual(lc.stop(self.root, 'other')['decision'], 'block')
+        self.assertEqual(lc.stop(self.root, 'other'), {})
+        self.items[0]['responsible']['id'] = 'session'
+        self.assertEqual(lc.stop(self.root, 'session'), {})
+
+    def test_failed_message_survives_suppression(self):
+        self.add_job('unrecordable')
+        with mock.patch.object(lc, 'marker_values', return_value={'unrecordable': {'count': 3}}):
+            first = lc.stop(self.root, 'session')
+            self.assertEqual(first['decision'], 'block')
+            self.assertIn('사용자 확인', first['systemMessage'])
+            self.assertEqual(lc.stop(self.root, 'session'), {'systemMessage': first['systemMessage']})
+
+    def test_record_write_failure_keeps_blocking(self):
+        for error in (OSError('write failed'), lc.HookDeadline()):
+            with self.subTest(error=type(error)), mock.patch.object(lc.os, 'replace', side_effect=error):
+                self.assertEqual(lc.stop(self.root, 'session')['decision'], 'block')
+                self.assertFalse(self.path.exists())
+                self.assertEqual(list(self.path.parent.iterdir()), [])
 
 
 class PromptFingerprintTests(unittest.TestCase):
