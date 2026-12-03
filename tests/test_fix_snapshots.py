@@ -138,7 +138,7 @@ class SnapshotTests(unittest.TestCase):
             self.job('owner-job', 'creator', kind='owner', target_dir=owner_target)
         self.assertCountEqual([call.args[0] for call in probe.call_args_list],
                               [*matching.values(), owner_target])
-        self.assertEqual(self.snapshot('old')['obligations'][0]['category'], '사용자판단')
+        self.assertEqual(self.snapshot('old')['obligations'][0]['category'], '주인 없음')
         self.assertEqual(self.snapshot('creator')['obligations'][0]['category'], '다른 세션으로 넘어감')
         self.assertFalse(lc.snapshot_path(self.root, 'unrelated').exists())
         self.store.patch('owner-job', state='cancelled')
@@ -186,7 +186,7 @@ class SnapshotTests(unittest.TestCase):
         old_projects = lc.project_map(view['jobs'], view['instances'])
         old_items = lc.obligations(view, sid, lc.hub_roots(self.root), old_projects)
         self.assertEqual([(i['job_id'], i['category']) for i in old_items],
-                         [('own', '내 작업'), ('owner', '사용자판단'), ('inherited', '다른 세션으로 넘어감')])
+                         [('own', '내 작업'), ('owner', '주인 없음'), ('inherited', '다른 세션으로 넘어감')])
         path = lc.snapshot_path(self.root, sid)
         path.parent.mkdir()
         path.write_text(json.dumps(dict(generation=view['generation'], obligations=old_items)))

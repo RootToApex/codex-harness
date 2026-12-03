@@ -123,16 +123,43 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(code, 2, (command, result))
             called.assert_not_called()
 
-    def test_take_handoff_and_immutable_creator(self):
-        job = self.job()
-        result, code = h.dispose_job(self.store, 'handoff', job['job_id'], dict(note='사용자 판단'))
-        self.assertEqual(code, 0)
-        self.assertEqual(lc.stop(self.root, self.sid), {})
+    def test_take_legacy_handoff_and_immutable_creator(self):
+        job = self.job(responsible=dict(kind='owner', id=None, epoch=2, reason='handoff'))
         result, code = h.dispose_job(self.store, 'take', job['job_id'], {}, expect_epoch=2)
         self.assertEqual(code, 0)
         self.assertEqual(result['responsible']['id'], self.sid)
         self.assertEqual(result['responsible']['epoch'], 3)
         self.assertEqual(self.store.get(job['job_id'])['created_by'], self.sid)
+
+    def test_handoff_rejected_without_owner_change(self):
+        job = self.job()
+        result, code = h.dispose_job(self.store, 'handoff', job['job_id'], dict(note='넘김'))
+        self.assertEqual(code, 2)
+        self.assertIn('close --outcome rejected --note', result['reason'])
+        self.assertIn('cancel', result['reason'])
+        self.assertEqual(self.store.get(job['job_id'])['responsible'], job['responsible'])
+
+    def test_guidance_never_recommends_handoff(self):
+        for state in ('queued', 'running', 'review_ready', 'awaiting_continue', 'apply_interrupted'):
+            job = self.job(state=state)
+            items = [lc.obligation_item(job, '내 작업')]
+            self.assertNotIn('handoff', lc.describe(items))
+            self.assertNotIn('handoff', lc.describe(items, prompt=True))
+            self.assertNotIn('handoff', lc.stop(self.root, self.sid).get('reason', ''))
+
+    def test_orphan_waits_for_hub_then_becomes_obligation(self):
+        job = self.job(target_dir=str(self.root/'missing'), origin_cwd=str(self.root/'old'))
+        hub = self.root/'hub'; hub.mkdir()
+        (self.root/'config.json').write_text(json.dumps({'hub_roots':[str(hub)]}))
+        with mock.patch.object(lc, 'alive', return_value=False):
+            lc.reconcile(self.store)
+        self.assertEqual(self.store.get(job['job_id'])['responsible']['reason'], 'orphaned')
+        candidate = self.other('hub', cwd=hub); self.register(candidate, 10)
+        with mock.patch.object(lc, 'alive', side_effect=lambda i:i.get('pid')==candidate['pid']):
+            lc.reconcile(self.store)
+        self.assertEqual(self.store.get(job['job_id'])['responsible']['id'], 'hub')
+        value, _ = lc.load_obligations(self.root, 'hub')
+        self.assertEqual(value['obligations'][0]['category'], '인수')
 
     def test_wait_registration_and_finally_removal(self):
         job = self.job(state='running')
@@ -302,7 +329,9 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(lc.reconcile(self.store)['changed'],[])
 
     def test_reconcile_op_blocks_adoption_but_not_orphaning_or_return(self):
-        job = self.job(); candidate = self.other(cwd=self.root); self.register(candidate,10)
+        job = self.job(target_dir=str(self.root/'missing'))
+        candidate = self.other(cwd=self.root); self.register(candidate,10)
+        (self.root/'config.json').write_text(json.dumps({'hub_roots':[str(self.root)]}))
         with self.store.transaction():
             self.store.db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?)',
                 ('op',job['job_id'],'apply',self.who['instance'],json.dumps(lc.process_identity()),1))
@@ -334,7 +363,7 @@ class LedgerTests(unittest.TestCase):
     def test_hub_roots_home_and_project_priority(self):
         target = self.root/'target'; target.mkdir()
         hub = self.root/'hub'; hub.mkdir()
-        job = self.job(target_dir=str(target),origin_cwd=str(hub))
+        job = self.job(target_dir=str(target),origin_cwd=str(self.root/'old'))
         a,b = self.other('hub',cwd=hub), self.other('project',987655,cwd=target)
         self.register(a,100); self.register(b,5)
         (self.root/'config.json').write_text(json.dumps({'hub_roots':[str(hub)]}))
@@ -346,7 +375,7 @@ class LedgerTests(unittest.TestCase):
         with mock.patch.object(lc,'alive',side_effect=lambda i:i['pid']!=self.who['pid']):
             lc.reconcile(self.store)
         self.assertEqual(self.store.get(second['job_id'])['responsible']['id'],'hub')
-        self.assertEqual(self.store.get(third['job_id'])['responsible']['kind'],'owner')
+        self.assertEqual(self.store.get(third['job_id'])['responsible']['id'],'hub')
 
     def test_project_common_dir_worktrees_and_different_repositories(self):
         repo,worktree,other = (self.root/n for n in ('repo','worktree','otherrepo'))
@@ -435,7 +464,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.store.get(job['job_id'])['responsible']['id'],'b')
         self.store.patch(job['job_id'],responsible=dict(kind='owner',id=None,epoch=3,reason='handoff'))
         value,_=lc.load_obligations(self.root,'b')
-        self.assertEqual(value['obligations'][0]['category'],'사용자판단')
+        self.assertEqual(value['obligations'][0]['category'],'주인 없음')
         value,_=lc.load_obligations(self.root,'unrelated')
         self.assertEqual(value['obligations'],[])
 

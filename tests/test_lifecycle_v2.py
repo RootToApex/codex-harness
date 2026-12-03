@@ -215,14 +215,19 @@ class LifecycleCommandTests(unittest.TestCase):
         self.assertEqual(self.cli('status','--request-id','close-once')['result'], result)
         self.assertEqual(self.cli('status','--request-id','unknown')['status'], 'unknown')
 
-    def test_handoff_take_and_apply_interrupted_dispositions(self):
+    def test_handoff_rejection_take_and_apply_interrupted_dispositions(self):
         job = self.start()
         self.wait(job)
-        owner = self.cli('handoff',job,'--to','owner','--note','사용자 판단')
-        self.assertEqual(owner['responsible']['kind'], 'owner')
+        before = self.store().get(job)['responsible']
+        rejected = self.cli('handoff',job,'--to','owner','--note','사용자 판단', expect=2)
+        self.assertIn('close --outcome rejected --note', rejected['reason'])
+        self.assertIn('cancel', rejected['reason'])
+        self.assertEqual(self.store().get(job)['responsible'], before)
+        owner = dict(kind='owner', id=None, epoch=before['epoch']+1, reason='handoff')
+        self.store().patch(job, responsible=owner)
         self.cli('close',job,'--outcome','rejected','--note','거절', expect=2)
         taken = self.cli('take',job)
-        self.assertEqual(taken['responsible']['epoch'], owner['responsible']['epoch'] + 1)
+        self.assertEqual(taken['responsible']['epoch'], owner['epoch'] + 1)
         store = self.store()
         store.patch(job,state='apply_interrupted')
         self.cli('cancel',job,'--reason','중단', expect=2)

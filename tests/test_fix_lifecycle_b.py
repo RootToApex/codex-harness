@@ -80,11 +80,10 @@ class FixLifecycleTests(unittest.TestCase):
         self.assertIn(second['job_id'], result['reason'])
         self.assertNotIn(first['job_id'], result['reason'])
 
-    def test_local_handoff_note_appears_in_status_and_obligations(self):
+    def test_legacy_handoff_note_appears_in_status_and_obligations(self):
         self.job()
-        result, code = h.dispose_job(self.store, 'handoff', 'job', {'note': '사용자 검토 필요'})
-        self.assertEqual(code, 0)
-        self.assertEqual(result['responsible']['note'], '사용자 검토 필요')
+        self.store.patch('job', responsible=dict(kind='owner', id=None, epoch=2,
+                                               reason='handoff', note='사용자 검토 필요'))
         self.assertEqual(h.summary(self.store, self.store.get('job'))['responsible']['note'], '사용자 검토 필요')
         value, _ = lc.load_obligations(self.store.root, self.sid)
         self.assertIn('사용자 검토 필요', lc.describe(value['obligations']))
@@ -130,7 +129,7 @@ class FixLifecycleTests(unittest.TestCase):
         self.assertIn('자동 복구 실패', lc.describe(obligations['obligations']))
         self.assertEqual(status_line.collect(self.sid)['counts']['apply_interrupted'], 1)
         result, code = h.dispose_job(self.store, 'handoff', 'job', {'note': '기록 조사 필요'})
-        self.assertEqual((code, result['responsible']['kind']), (0, 'owner'))
+        self.assertEqual((code, result['responsible']['kind']), (2, 'session'))
 
     def test_prompt_docs_describe_fingerprint_suppression(self):
         self.job()
@@ -307,7 +306,7 @@ class FixLifecycleTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(transactions, [False, False])
 
-    def test_handoff_preserves_project_based_obligation_categories(self):
+    def test_legacy_handoff_preserves_project_based_obligation_categories(self):
         project = self.base / 'another-project'
         project.mkdir()
         matching = dict(self.who, session_id='matching', instance='matching-instance',
@@ -316,10 +315,10 @@ class FixLifecycleTests(unittest.TestCase):
             lc.register(self.store.db, matching, 7, hook=True)
         job = self.job('a' * 32, target_dir=str(project), created_by='creator')
         note = '사용자 검토 필요'
-        _, code = h.dispose_job(self.store, 'handoff', job['job_id'], {'note': note})
-        self.assertEqual(code, 0)
+        self.store.patch(job['job_id'], previous_sessions=[self.sid],
+                         responsible=dict(kind='owner', id=None, epoch=2, reason='handoff', note=note))
         lc.write_snapshots(self.store.root)
-        for sid, category in (('matching', '사용자판단'), ('creator', '다른 세션으로 넘어감'),
+        for sid, category in (('matching', '주인 없음'), ('creator', '다른 세션으로 넘어감'),
                               (self.sid, '다른 세션으로 넘어감')):
             with self.subTest(session=sid):
                 value, _ = lc.load_obligations(self.store.root, sid)

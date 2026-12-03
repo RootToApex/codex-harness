@@ -3259,11 +3259,7 @@ def dispose_job(store, command, job_id, options, **request):
             job.update(state='closed', outcome=outcome, reason=options.get('note') or '후속 작업으로 넘김',
                        disposition=options)
         elif command == 'handoff':
-            if state in TERMINAL or not (options.get('note') or '').strip():
-                raise HarnessError('열린 작업과 --note 필요', 2, job_id)
-            job['previous_sessions'] = sorted(set(job.get('previous_sessions', []) + [job['responsible']['id']]))
-            job['responsible'] = {'kind': 'owner', 'id': None, 'epoch': job['responsible']['epoch'] + 1,
-                                  'since': time.time(), 'reason': 'handoff', 'note': options['note']}
+            raise HarnessError('넘기기는 없어졌습니다. close --outcome rejected --note 또는 cancel 로 끝내세요.', 2, job_id)
         elif command == 'take':
             if state in TERMINAL or job['responsible']['kind'] != 'owner':
                 raise HarnessError('주인 없는 열린 작업만 take 가능', 2, job_id)

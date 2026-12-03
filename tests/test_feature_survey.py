@@ -524,10 +524,10 @@ class SurveyTests(SurveyFixture):
     def test_prompt_shows_all_session_items_and_only_owner_preview(self):
         def item(i, category):
             return dict(job_id=i, state='failed', title='', category=category)
-        owners = [item('owner:%d' % i, '사용자판단') for i in range(15)]
+        owners = [item('owner:%d' % i, '주인 없음') for i in range(15)]
         own = [item('own:%d' % i, '내 작업') for i in range(21)] + [item('last-adopted', '인수')]
         text = h.lc.describe(owners + own, prompt=True)
-        self.assertIn('사용자판단 15', text)
+        self.assertIn('주인 없음 15', text)
         self.assertIn('last-adopted', text)
         self.assertLess(text.index('last-adopted'), text.index('owner:0'))
         self.assertNotIn('owner:14', text)

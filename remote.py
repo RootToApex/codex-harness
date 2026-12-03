@@ -392,8 +392,8 @@ def local_change(store, host, args, who):
                     raise h.HarnessError('진행 중 명령 있음',4,key)
                 if value['state'] in h.TERMINAL:
                     raise h.HarnessError('열린 작업만 이전 가능',2,key)
-                if command=='handoff' and not args.note.strip():
-                    raise h.HarnessError('--note 필요',2,key)
+                if command=='handoff':
+                    raise h.HarnessError('넘기기는 없어졌습니다. close --outcome rejected --note 또는 cancel 로 끝내세요.',2,key)
             elif value['state'] not in PENDING:
                 raise h.HarnessError('미확정 요청만 처리 가능; 작업 cancel 사용',2,value.get('job_id'))
             op_id = uuid.uuid4().hex
@@ -404,10 +404,9 @@ def local_change(store, host, args, who):
                 value.update(state='withdraw_unconfirmed',withdrawal=dict(request_id=args.request_id,
                     owner_session=who['session_id'],owner_epoch=args.expect_epoch))
             else:
-                taking = command in ('take','take-request')
                 old_owner = value['responsible']
-                value['responsible'] = dict(kind='session' if taking else 'owner',id=who['session_id'] if taking else None,
-                    epoch=old_owner['epoch']+1,since=time.time(),reason='take' if taking else 'handoff')
+                value['responsible'] = dict(kind='session',id=who['session_id'],
+                    epoch=old_owner['epoch']+1,since=time.time(),reason='take')
                 if old_owner.get('id'):
                     value['previous_sessions'] = sorted(set(value.get('previous_sessions',[])+[old_owner['id']]))
                 value['note'] = getattr(args,'note',None)

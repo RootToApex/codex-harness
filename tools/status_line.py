@@ -291,7 +291,7 @@ def render(result):
         text += ' 📋' + str(pending)
     if not any(counts.values()):
         text += '0'
-    text += ' · 사용자판단 %d(고아 %d) · 원격미확정 %d · 정리실패 %d' % (result.get('owner', 0), result.get('orphaned', 0), result.get('remote_unconfirmed',0), result.get('cleanup_failed', 0))
+    text += ' · 주인 없음 %d(고아 %d) · 원격미확정 %d · 정리실패 %d' % (result.get('owner', 0), result.get('orphaned', 0), result.get('remote_unconfirmed',0), result.get('cleanup_failed', 0))
     if result.get('remote_error'):
         text += ' · ' + result['remote_error']
     if result.get('storage_failed'):

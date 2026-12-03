@@ -248,7 +248,7 @@ def obligations(view, sid, roots, projects=None):
         if owner.get('kind') == 'session' and owner.get('id') == sid:
             category = '인수' if owner.get('reason') == 'adopted' else '내 작업'
         elif owner.get('kind') == 'owner' and any(match_rank(job, i, roots, projects) is not None for i in registered):
-            category = '사용자판단'
+            category = '주인 없음'
         elif sid == job.get('created_by') or sid in job.get('previous_sessions', []):
             category = '다른 세션으로 넘어감'
         if category:
@@ -575,14 +575,14 @@ def describe(items, markers=None, *, prompt=False):
                      or item.get('remote_error') or item.get('apply_recovery')]
         visible = own + others[:3] + important
     for item in visible:
-        commands = ('wait 또는 handoff --to owner' if item['state'] in ('queued','running') else
-                    'resume/close/apply/recover-apply 또는 handoff --to owner')
-        if item['category'] == '사용자판단':
+        commands = ('wait 또는 cancel' if item['state'] in ('queued','running') else
+                    'resume/close/apply/recover-apply/cancel')
+        if item['category'] == '주인 없음':
             commands = 'take'
         elif item['category'] == '다른 세션으로 넘어감':
             commands = 'obligations로 책임자 확인'
         if item.get('remote_request'):
-            commands = '원격 접수 미확정: take-request' if item['category']=='사용자판단' else '원격 접수 미확정: status --request-id / cancel-request'
+            commands = '원격 접수 미확정: take-request' if item['category']=='주인 없음' else '원격 접수 미확정: status --request-id / cancel-request'
         elif item.get('host'):
             commands = 'remote %s %s' % (item['host'],commands)
         if item.get('remote_error'):
@@ -713,6 +713,8 @@ def reconcile(store, job_id=None, publish=True):
                 chosen, reason = original, 'returned'
             elif job['job_id'] not in active | pending_ops:
                 candidates = [(match_rank(job, i, roots, projects), -i['event_ts'], i['session_id']) for i in registered]
+                candidates.extend((2, -i['event_ts'], i['session_id']) for i in registered
+                                  if os.path.realpath(i['cwd']) in roots)
                 candidates = [c for c in candidates if c[0] is not None]
                 if candidates:
                     chosen, reason = min(candidates)[2], 'adopted'

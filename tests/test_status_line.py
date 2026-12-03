@@ -141,7 +141,7 @@ class StatusLineTests(unittest.TestCase):
         self.stdout()
         self.rollout()
         output, elapsed = self.cli()
-        self.assertEqual(output, 'Codex 내 ▶1 ⏸1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0 · 4분 · 도구 22 · 스레드 누적 1.11M(새 78.74k·출력 17.93k)\n')
+        self.assertEqual(output, 'Codex 내 ▶1 ⏸1 · 주인 없음 0(고아 0) · 원격미확정 0 · 정리실패 0 · 4분 · 도구 22 · 스레드 누적 1.11M(새 78.74k·출력 17.93k)\n')
         self.assertLessEqual(len(output.rstrip()), 120)
         print('STATUS_LINE_EXAMPLE running=' + repr(output) + ' elapsed_ms=%.2f' % elapsed)
         debug, _ = self.cli('--json')
@@ -178,20 +178,20 @@ class StatusLineTests(unittest.TestCase):
             self.db.executemany('INSERT INTO ' + table + ' VALUES (?)', ((row,) for row in rows)).close()
         self.db.commit()
         output, _ = self.cli()
-        self.assertEqual(output, 'Codex 내 ⏸2 · 사용자판단 1(고아 1) · 원격미확정 1 · 정리실패 0 · ?\n')
+        self.assertEqual(output, 'Codex 내 ⏸2 · 주인 없음 1(고아 1) · 원격미확정 1 · 정리실패 0 · ?\n')
 
     def test_legacy_database_without_resources_preserves_job_counts(self):
         self.job(state='queued')
         self.db.execute('DROP TABLE resources').close()
         self.db.commit()
         output, _ = self.cli()
-        self.assertEqual(output, 'Codex 내 ⏸1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0 · ?\n')
+        self.assertEqual(output, 'Codex 내 ⏸1 · 주인 없음 0(고아 0) · 원격미확정 0 · 정리실패 0 · ?\n')
 
     def test_missing_rollout(self):
         self.job()
         self.stdout()
         output, elapsed = self.cli()
-        self.assertEqual(output, 'Codex 내 ▶1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0 · 4분 · 도구 22 · ?(새 ?·출력 ?)\n')
+        self.assertEqual(output, 'Codex 내 ▶1 · 주인 없음 0(고아 0) · 원격미확정 0 · 정리실패 0 · 4분 · 도구 22 · ?(새 ?·출력 ?)\n')
         print('STATUS_LINE_EXAMPLE missing_rollout=' + repr(output) + ' elapsed_ms=%.2f' % elapsed)
 
     def test_missing_database_and_bad_json(self):
@@ -228,7 +228,7 @@ class StatusLineTests(unittest.TestCase):
         before = self.state_snapshot()
         # SQLite builds differ in whether mode=ro can bootstrap absent WAL
         # sidecars. Match that observed capability, without immutable fallback.
-        expected = 'Codex 내 ⏸1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0\n'
+        expected = 'Codex 내 ⏸1 · 주인 없음 0(고아 0) · 원격미확정 0 · 정리실패 0\n'
         probe = None
         try:
             probe = sqlite3.connect((self.state/'harness.sqlite3').as_uri()+'?mode=ro',uri=True)
@@ -260,7 +260,7 @@ class StatusLineTests(unittest.TestCase):
         before = self.state_snapshot()
         output, _ = self.cli()
         self.assertEqual(self.state_snapshot(), before)
-        self.assertEqual(output, 'Codex 내 ⏸1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0\n')
+        self.assertEqual(output, 'Codex 내 ⏸1 · 주인 없음 0(고아 0) · 원격미확정 0 · 정리실패 0\n')
 
     def test_large_rollout_bounded_tail_and_latest_event(self):
         self.job()
@@ -293,7 +293,7 @@ class StatusLineTests(unittest.TestCase):
         self.rollout('2025/12/31', 1)
         self.rollout()
         output, _ = self.cli()
-        self.assertIn('▶2 ❓1 · 사용자판단 0(고아 0) · 원격미확정 0 · 정리실패 0 · 10분 · 도구 44 · 스레드 누적 2.22M', output)
+        self.assertIn('▶2 ❓1 · 주인 없음 0(고아 0) · 원격미확정 0 · 정리실패 0 · 10분 · 도구 44 · 스레드 누적 2.22M', output)
 
     def test_rollback_lock_without_wal(self):
         self.db.execute('BEGIN EXCLUSIVE').close()
@@ -361,12 +361,12 @@ class StatusLineTests(unittest.TestCase):
         output,_=self.cli()
         self.assertIn('내 🔁1',output)
         self.assertNotIn('▶',output)
-        self.assertIn('사용자판단 1(고아 1) · 원격미확정 0 · 정리실패 1',output)
+        self.assertIn('주인 없음 1(고아 1) · 원격미확정 0 · 정리실패 1',output)
         with mock.patch.dict(os.environ,self.env):
             missing=status_line.collect()
         self.assertEqual(sum(missing['counts'].values()),0)
         self.assertEqual(missing['owner'],1)
-        self.assertIn('내 0 · 사용자판단 1(고아 1)',status_line.render(missing))
+        self.assertIn('내 0 · 주인 없음 1(고아 1)',status_line.render(missing))
 
     def test_all_disposition_states_and_failure_markers(self):
         import lifecycle as lc

@@ -73,6 +73,14 @@ class RemoteTests(unittest.TestCase):
         self.assertTrue(request['payload']['files']['instruction'])
         self.assertEqual(request['state'], 'confirmed')
 
+    def test_handoff_rejected_without_owner_change(self):
+        jid = self.start()['job_id']
+        before = self.ledger(jid)['responsible']
+        result = self.mutate('handoff', jid, '--to', 'owner', '--note', '판단', code=2)
+        self.assertIn('close --outcome rejected --note', result['reason'])
+        self.assertIn('cancel', result['reason'])
+        self.assertEqual(self.ledger(jid)['responsible'], before)
+
     def test_lost_response_requery_without_duplicate_start(self):
         self.mode.write_text('lose')
         self.start(code=3)
@@ -123,6 +131,13 @@ class RemoteTests(unittest.TestCase):
         import remote
         return remote.get(self.store, 'remote_jobs', jid)
 
+    def legacy_owner(self, jid):
+        import remote
+        value = self.ledger(jid)
+        value['responsible'] = dict(kind='owner', id=None,
+                                    epoch=value['responsible']['epoch']+1, reason='handoff')
+        remote.put(self.store, 'remote_jobs', value)
+
     def mutate(self, command, jid, *options, code=0, rid=None):
         job = self.ledger(jid)
         return self.cli(command, jid, *options, '--request-id', rid or uuid.uuid4().hex,
@@ -158,15 +173,13 @@ class RemoteTests(unittest.TestCase):
             arguments=dict(command=command,job_id=jid,request_id=rid,expect_revision=job['revision'],
                            expect_epoch=job['responsible']['epoch'],**options))
 
-    def test_handoff_take_local_commit_and_pending_blocks_disposition(self):
+    def test_legacy_owner_take_local_commit_and_pending_blocks_disposition(self):
         jid = self.start()['job_id']
         self.mode.write_text('offline')
-        value = self.mutate('handoff',jid,'--to','owner','--note','판단')
-        self.assertEqual(value['responsible']['reason'],'handoff')
-        self.assertEqual(value['responsible']['epoch'],2)
-        self.assertIn('remote_fence',value)
+        self.legacy_owner(jid)
         value = self.mutate('take',jid)
         self.assertEqual(value['responsible']['epoch'],3)
+        self.assertIn('remote_fence',value)
         result = self.mutate('cancel',jid,'--reason','중단',code=4)
         self.assertIn('펜스',result['reason'])
         self.mode.write_text('normal')
@@ -251,7 +264,7 @@ class RemoteTests(unittest.TestCase):
     def test_refresh_preserves_owner_revision_and_last_state_on_failure(self):
         import remote
         jid = self.start()['job_id']
-        self.mutate('handoff',jid,'--to','owner','--note','판단')
+        self.legacy_owner(jid)
         with self.backend() as store:
             store.patch(jid,state='failed',reason='fixture')
         self.cli('status',jid)
@@ -488,7 +501,7 @@ class RemoteTests(unittest.TestCase):
         with self.backend() as store:
             self.assertEqual(store.get(jid)['cancel_requested'],'종료')
 
-    def test_handoff_take_then_recover_apply_both_directions(self):
+    def test_legacy_owner_take_then_recover_apply_both_directions(self):
         for direction in ('--resume','--rollback'):
             with self.subTest(direction=direction):
                 jid = self.start(direction.lstrip('-'))['job_id']
@@ -497,7 +510,7 @@ class RemoteTests(unittest.TestCase):
                 (self.target/'a').write_text('editor conflict')
                 value = self.mutate('apply',jid,'--reviewed-hash',hash_value,code=4)
                 self.assertEqual(value['state'],'apply_interrupted')
-                self.mutate('handoff',jid,'--to','owner','--note','판단')
+                self.legacy_owner(jid)
                 self.mutate('take',jid)
                 (self.target/'a').write_text('before')
                 value = self.mutate('recover-apply',jid,direction)
@@ -585,19 +598,19 @@ class RemoteTests(unittest.TestCase):
         value = self.cli('start','--instruction',str(path),'--request-id','implicit')
         self.assertEqual(value['local_dir'],str(self.target))
 
-    def test_handoff_take_hold_their_own_op_only_inside_transaction(self):
+    def test_take_holds_its_own_op_only_inside_transaction(self):
         import remote
         jid = self.start()['job_id']
+        self.legacy_owner(jid)
         original = remote.put
         seen = []
         def observe(store,table,value):
-            if table=='remote_jobs' and value['responsible']['reason'] in ('handoff','take'):
+            if table=='remote_jobs' and value['responsible']['reason'] == 'take':
                 row = store.db.execute('SELECT command FROM ops WHERE job_id=?',(jid,)).fetchone()
                 self.assertIsNotNone(row)
                 seen.append(row[0])
             return original(store,table,value)
         with mock.patch.object(remote,'put',side_effect=observe):
-            self.mutate('handoff',jid,'--to','owner','--note','판단')
             self.mutate('take',jid)
-        self.assertEqual(seen,['handoff','take'])
+        self.assertEqual(seen,['take'])
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM ops').fetchone()[0],0)
