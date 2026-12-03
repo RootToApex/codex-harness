@@ -65,6 +65,29 @@ class WorktreeReleaseTests(unittest.TestCase):
         self.assertFalse(self.registered(self.tree))
         self.assertFalse(self.tree.exists())
 
+    def test_removed_repository_git_directory_preserves_residue(self):
+        shutil.rmtree(self.repo / '.git')
+        (self.tree / 'residue').write_text('leftover')
+
+        with mock.patch.object(h, 'git') as git:
+            self.release()
+
+        git.assert_not_called()
+        self.assertEqual((self.tree / 'residue').read_text(), 'leftover')
+
+    def test_dangling_repository_git_link_is_not_treated_as_absent(self):
+        shutil.rmtree(self.repo / '.git')
+        (self.repo / '.git').symlink_to(self.root / 'missing-git')
+
+        # 상위 폴더가 git 저장소여도 결과가 같도록 git 호출 여부로 확인한다.
+        with mock.patch.object(h, 'git', side_effect=h.HarnessError('git 실패')) as git:
+            with self.assertRaises(h.HarnessError):
+                self.release()
+
+        git.assert_called()
+        self.assertTrue(self.tree.is_dir())
+        self.assertTrue((self.repo / '.git').is_symlink())
+
     def test_similarly_named_stale_registration_is_preserved(self):
         other = self.add_worktree('tree-other')
         (self.tree / '.git').unlink()

@@ -761,6 +761,11 @@ def release_worktree(job, ident, *, verify_existing=False):
         verify_workspace_evidence(job)
     if not root:
         return
+    try:
+        (root / '.git').lstat()
+    except FileNotFoundError:
+        # git_root is the recorded --show-toplevel; do not discover a parent repo.
+        return
     path=ident['path']
     result=h.git(root,'worktree','list','--porcelain','-z')
     if b'worktree '+os.fsencode(path) not in result.stdout.split(b'\0'):

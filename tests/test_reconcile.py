@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -700,7 +701,48 @@ class ReconcileTests(unittest.TestCase):
         self.assertTrue(path.is_dir())
         self.assertEqual(h._reconciler.resource(self.store, rid)['state'], 'released')
 
+    def test_removed_git_directory_releases_workspace_and_worktree_in_one_stage(self):
+        job = self.job(state='closed')
+        repo = self.root / 'repo'
+        repo.mkdir()
+        h.git(repo, 'init', '-q')
+        h.git(repo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+              'commit', '--allow-empty', '-m', 'fixture')
+        owner = self.root / 'job-folder'
+        owner.mkdir()
+        tree = owner / 'tree'
+        h.git(repo, 'worktree', 'add', '--detach', '--no-checkout', str(tree), 'HEAD')
+        h.save_json(owner / 'owner.json', {'job_id': job['job_id']})
+        raw = Path(self.store.run(job['latest_run_id'])['artifact_dir'])
+        bundle = raw / 'changes.json'
+        h.save_json(bundle, {})
+        h.write_manifest(raw, {})
+        self.store.patch(job['job_id'], work_dir=str(tree), git_root=str(repo),
+                         preservation={'ok': True}, bundle_path=str(bundle),
+                         change_hash=h.digest(h.canonical({})))
+        for kind, ident in (('worktree', dict(path=str(tree), git_root=str(repo))),
+                            ('workspace', h.folder_identity(owner))):
+            h.plan_resource(self.store, job, job['latest_run_id'], kind, ident, resource_id=kind)
+            self.store.db.execute("UPDATE resources SET state='error',error='git failure' WHERE id=?", (kind,))
+            self.store.db.execute('INSERT INTO reconcile_failures VALUES(4,?,3,?)', (kind, 'git failure'))
+        shutil.rmtree(repo / '.git')
+        shutil.rmtree(tree)
+
+        # 저장소가 아닌 폴더에서 git 을 부르면 실패한다. 상위 폴더가 git 저장소인
+        # 환경에서도 같은 결과가 나오도록 실패를 고정한다.
+        with mock.patch.object(h, 'git', side_effect=h.HarnessError('git 실패: 저장소 아님')):
+            h.reconcile_stage(self.store, 4, time.monotonic()+4)
+
+        for kind in ('worktree', 'workspace'):
+            res = h._reconciler.resource(self.store, kind)
+            self.assertEqual((res['state'], res['error']), ('released', None))
+        self.assertFalse(owner.exists())
+        self.assertTrue(repo.is_dir())
+        self.assertEqual(self.store.get(job['job_id'])['cleanup'], {'ok': True, 'retained': False})
+        self.assertFalse(self.store.db.execute('SELECT 1 FROM reconcile_failures').fetchone())
+
     def test_existing_repository_git_failure_still_retries(self):
+        h.git(self.root, 'init', '-q')
         job = self.job()
         ident = dict(path=str(self.root/'missing-worktree'), git_root=str(self.root))
         rid = h.plan_resource(self.store, job, job['latest_run_id'], 'worktree', ident)
