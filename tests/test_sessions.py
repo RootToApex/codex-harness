@@ -154,12 +154,105 @@ class LedgerTests(unittest.TestCase):
         with mock.patch.object(lc, 'alive', return_value=False):
             lc.reconcile(self.store)
         self.assertEqual(self.store.get(job['job_id'])['responsible']['reason'], 'orphaned')
+        since = self.store.get(job['job_id'])['responsible']['since']
         candidate = self.other('hub', cwd=hub); self.register(candidate, 10)
-        with mock.patch.object(lc, 'alive', side_effect=lambda i:i.get('pid')==candidate['pid']):
+        with mock.patch.object(lc, 'alive', side_effect=lambda i:i.get('pid')==candidate['pid']), \
+             mock.patch.object(lc.time, 'time', return_value=since+6*3600):
             lc.reconcile(self.store)
         self.assertEqual(self.store.get(job['job_id'])['responsible']['id'], 'hub')
         value, _ = lc.load_obligations(self.root, 'hub')
         self.assertEqual(value['obligations'][0]['category'], '인수')
+
+    def test_ancestor_adoption_prefers_deepest_without_grace(self):
+        hub = self.root / 'hub'
+        parent = hub / 'project'
+        deep = parent / 'work'
+        (self.root/'config.json').write_text(json.dumps({'hub_roots':[str(hub)]}))
+        for sid, pid, cwd, ts in [('hub', 901, hub, 100), ('parent', 902, parent, 90),
+                                  ('deep', 903, deep, 1)]:
+            self.register(self.other(sid, pid, cwd), ts)
+        for field in ('target_dir', 'origin_cwd'):
+            with self.subTest(field=field):
+                fields = dict(target_dir=str(self.root/'elsewhere'), origin_cwd='/unrelated')
+                fields[field] = str(deep/'child')
+                job = self.job(state='running', **fields)
+                with mock.patch.object(lc, 'alive', side_effect=lambda i:i['pid']!=self.who['pid']), \
+                     mock.patch.object(lc, 'process_start', return_value=1), \
+                     mock.patch.object(lc, 'project', side_effect=os.path.realpath):
+                    lc.reconcile(self.store, publish=False)
+                current = self.store.get(job['job_id'])
+                self.assertEqual(current['responsible']['id'], 'deep')
+                self.assertEqual(current['adoption_rank'], 2)
+
+    def test_last_hub_adoption_waits_six_hours_from_orphaning(self):
+        hub = self.root/'hub'
+        (self.root/'config.json').write_text(json.dumps({'hub_roots':[str(hub)]}))
+        self.register(self.other('hub', 901, hub), 10)
+        job = self.job(target_dir=str(self.root/'missing'), origin_cwd='/unrelated')
+        with mock.patch.object(lc, 'alive', side_effect=lambda i:i['pid']==901), \
+             mock.patch.object(lc.time, 'time', return_value=100) as now:
+            lc.reconcile(self.store, publish=False)
+            self.assertEqual(self.store.get(job['job_id'])['responsible']['kind'], 'owner')
+            now.return_value = 100 + 6*3600 - 1
+            lc.reconcile(self.store, publish=False)
+            self.assertEqual(self.store.get(job['job_id'])['responsible']['kind'], 'owner')
+            now.return_value += 1
+            lc.reconcile(self.store, publish=False)
+            current = self.store.get(job['job_id'])
+            self.assertEqual(current['responsible']['id'], 'hub')
+            self.assertEqual(current['adoption_rank'], 3)
+
+    def test_adopted_hub_reevaluates_rank_return_and_ops(self):
+        hub = self.root/'hub'
+        parent = self.root/'project'
+        (self.root/'config.json').write_text(json.dumps({'hub_roots':[str(hub)]}))
+        self.register(self.other('hub', 901, hub), 10)
+        self.register(self.other('better', 902, parent), 20)
+        for rank in (None, 3):
+            for returning in (False, True):
+                for blocked in (False, True):
+                    with self.subTest(rank=rank, returning=returning, blocked=blocked):
+                        job = self.job(target_dir=str(parent/'child'), origin_cwd='/unrelated',
+                                       adopted_from=self.sid,
+                                       responsible=dict(kind='session', id='hub', epoch=2, reason='adopted'))
+                        if rank is not None:
+                            self.store.patch(job['job_id'], adoption_rank=rank)
+                        if blocked:
+                            with self.store.transaction():
+                                self.store.db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?)',
+                                    (job['job_id'],job['job_id'],'apply',self.who['instance'],
+                                     json.dumps(lc.process_identity()),2))
+                        with mock.patch.object(lc, 'alive', side_effect=lambda i:
+                                               returning or i.get('pid')!=self.who['pid']), \
+                             mock.patch.object(lc, 'process_start', return_value=1), \
+                             mock.patch.object(lc, 'project', side_effect=os.path.realpath):
+                            lc.reconcile(self.store, job_id=job['job_id'], publish=False)
+                        current = self.store.get(job['job_id'])
+                        self.assertEqual(current['responsible']['id'],
+                                         'hub' if blocked else self.sid if returning else 'better')
+                        self.assertEqual(current['responsible']['epoch'], 2 if blocked else 3)
+
+    def test_adopted_same_rank_does_not_move_to_newer_session(self):
+        hub = self.root/'hub'
+        (self.root/'config.json').write_text(json.dumps({'hub_roots':[str(hub)]}))
+        self.register(self.other('hub', 901, hub), 10)
+        self.register(self.other('newer', 902, hub), 20)
+        job = self.job(target_dir=str(self.root/'missing'), origin_cwd='/unrelated',
+                       adopted_from=self.sid,
+                       responsible=dict(kind='session', id='hub', epoch=2, reason='adopted'))
+        with mock.patch.object(lc, 'alive', side_effect=lambda i:i['pid']!=self.who['pid']), \
+             mock.patch.object(lc, 'process_start', return_value=1):
+            self.assertEqual(lc.reconcile(self.store, publish=False)['changed'], [])
+        self.assertEqual(self.store.get(job['job_id'])['responsible']['epoch'], 2)
+
+    def test_adopted_owner_probe_failure_keeps_responsibility(self):
+        self.register(self.other('hub', 901, self.root/'hub'), 10)
+        self.register(self.other('better', 902, self.root), 20)
+        job = self.job(adopted_from=self.sid, adoption_rank=3,
+                       responsible=dict(kind='session', id='hub', epoch=2, reason='adopted'))
+        with mock.patch.object(lc, 'process_start', side_effect=OSError('temporary')):
+            self.assertEqual(lc.reconcile(self.store, publish=False)['changed'], [])
+        self.assertEqual(self.store.get(job['job_id'])['responsible']['id'], 'hub')
 
     def test_wait_registration_and_finally_removal(self):
         job = self.job(state='running')
@@ -372,7 +465,11 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.store.get(job['job_id'])['responsible']['id'],'project')
         second = self.job(target_dir=str(self.root/'elsewhere'),origin_cwd=str(hub))
         third = self.job(target_dir=str(self.root/'elsewhere'),origin_cwd=str(Path.home()))
-        with mock.patch.object(lc,'alive',side_effect=lambda i:i['pid']!=self.who['pid']):
+        with mock.patch.object(lc,'alive',side_effect=lambda i:i['pid']!=self.who['pid']), \
+             mock.patch.object(lc.time, 'time', return_value=100) as now:
+            lc.reconcile(self.store)
+            self.assertEqual(self.store.get(third['job_id'])['responsible']['kind'], 'owner')
+            now.return_value += 6*3600
             lc.reconcile(self.store)
         self.assertEqual(self.store.get(second['job_id'])['responsible']['id'],'hub')
         self.assertEqual(self.store.get(third['job_id'])['responsible']['id'],'hub')

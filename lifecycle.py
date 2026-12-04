@@ -22,6 +22,7 @@ from multiprocessing import resource_tracker, shared_memory
 
 TERMINAL = {'applied', 'closed', 'cancelled'}
 STOP_REPEAT_SECONDS = 1800
+HUB_ADOPTION_GRACE_SECONDS = 6 * 3600
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS instance_meta (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL);
 INSERT OR IGNORE INTO instance_meta VALUES(1,0);
@@ -681,6 +682,21 @@ def op_alive(process):
     return bool(process and process.get('kind')=='remote') or alive(process)
 
 
+def adoption_rank(job, instance, roots, projects):
+    rank = match_rank(job, instance, roots, projects)
+    if rank is not None:
+        return rank, 0
+    cwd = os.path.realpath(instance['cwd'])
+    if cwd in roots:
+        return 3, 0
+    for path in (job_target(job), job.get('origin_cwd')):
+        if path:
+            target = Path(os.path.realpath(path))
+            if Path(cwd) == target or Path(cwd) in target.parents:
+                return 2, -len(Path(cwd).parts)
+    return 4, 0
+
+
 def reconcile(store, job_id=None, publish=True):
     # All liveness and git probes precede BEGIN IMMEDIATE. A full ledger
     # generation check also fences new ops and job changes during the survey.
@@ -691,6 +707,16 @@ def reconcile(store, job_id=None, publish=True):
     registered = [i for i in view['instances'] if alive(i)]
     living = {i['session_id'] for i in registered}
     active = {j for j, p in view['ops'] if op_alive(p)}
+    uncertain = set()
+    # alive treats failed probes as live; adopted owners also need a transfer fence.
+    adopted_sessions = {j.get('responsible', {}).get('id') for j in view['jobs']
+                        if j.get('responsible', {}).get('reason') == 'adopted'}
+    for instance in registered:
+        if instance['session_id'] in adopted_sessions:
+            try:
+                process_start(instance['pid'])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                uncertain.add(instance['session_id'])
     # The reconciler owns interrupted apply recovery; retain its fence until then.
     pending_ops = {j for j, _ in view['ops']}
     projects = project_map(view['jobs'], registered)
@@ -705,19 +731,37 @@ def reconcile(store, job_id=None, publish=True):
             responsible = job.get('responsible', {})
             if job['state'] in TERMINAL or responsible.get('reason') == 'handoff':
                 continue
-            if responsible.get('kind') == 'session' and responsible.get('id') in living:
+            current_live = responsible.get('kind') == 'session' and responsible.get('id') in living
+            adopted = responsible.get('reason') == 'adopted'
+            if current_live and not adopted:
+                continue
+            if responsible.get('id') in uncertain:
                 continue
             original = job.get('orphaned_from') if responsible.get('kind') == 'owner' else responsible.get('id')
-            chosen, reason = None, 'orphaned'
-            if original in living:
+            if adopted:
+                original = job.get('adoption_origin') or job.get('adopted_from') or job.get('created_by')
+            if current_live and job['job_id'] in active | pending_ops:
+                continue
+            now = time.time()
+            orphaned_since = job.get('orphaned_since', responsible.get('since', now)
+                                     if responsible.get('reason') == 'orphaned' else now)
+            chosen, reason, chosen_rank = None, 'orphaned', None
+            if original in living and not (adopted and job['job_id'] in active | pending_ops):
                 chosen, reason = original, 'returned'
             elif job['job_id'] not in active | pending_ops:
-                candidates = [(match_rank(job, i, roots, projects), -i['event_ts'], i['session_id']) for i in registered]
-                candidates.extend((2, -i['event_ts'], i['session_id']) for i in registered
-                                  if os.path.realpath(i['cwd']) in roots)
-                candidates = [c for c in candidates if c[0] is not None]
+                candidates = [(adoption_rank(job, i, roots, projects), -i['event_ts'], i['session_id'])
+                              for i in registered]
+                current_rank = job.get('adoption_rank')
+                if current_live and current_rank is None:
+                    current_rank = min(c[0][0] for c in candidates if c[2] == responsible['id'])
+                candidates = [c for c in candidates if c[0][0] < 4 and
+                              (c[0][0] != 3 or now - orphaned_since >= HUB_ADOPTION_GRACE_SECONDS) and
+                              (not current_live or c[0][0] < current_rank)]
                 if candidates:
-                    chosen, reason = min(candidates)[2], 'adopted'
+                    candidate = min(candidates)
+                    chosen, reason, chosen_rank = candidate[2], 'adopted', candidate[0][0]
+            if current_live and (chosen is None or chosen == responsible.get('id')):
+                continue
             kind = 'session' if chosen else 'owner'
             if responsible.get('kind') == kind and responsible.get('id') == chosen:
                 continue
@@ -727,10 +771,18 @@ def reconcile(store, job_id=None, publish=True):
             if chosen:
                 job['adopted_from'] = previous
                 job.pop('orphaned_from', None)
+                job.pop('orphaned_since', None)
+                if reason == 'adopted':
+                    job['adoption_origin'] = job.get('adoption_origin') or original
+                    job['adoption_rank'] = chosen_rank
+                else:
+                    job.pop('adoption_origin', None)
+                    job.pop('adoption_rank', None)
             else:
-                job['orphaned_from'] = original
+                job['orphaned_from'] = responsible.get('id') or original
+                job['orphaned_since'] = orphaned_since
             job['responsible'] = dict(kind=kind, id=chosen, epoch=responsible.get('epoch', 0)+1,
-                                      since=time.time(), reason=reason)
+                                      since=now, reason=reason)
             store.put(job)
             changes.append(job['job_id'])
     if publish:
