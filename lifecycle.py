@@ -232,6 +232,8 @@ def obligation_item(job, category):
     recovery = job.get('apply_recovery') or (job.get('remote_result') or {}).get('apply_recovery')
     if recovery:
         item['apply_recovery'] = recovery
+    if job['state'] == 'queued' and job.get('blocked_tmp_slots'):
+        item['blocked_tmp_slots'] = job['blocked_tmp_slots']
     return item
 
 
@@ -589,6 +591,8 @@ def describe(items, markers=None, *, prompt=False):
         if item.get('remote_error'):
             commands += ' 원격 미확인(%s)' % item.get('last_checked')
         flag = ' 처분 기록 불가' if markers.get(item['job_id'], {}).get('count', 0) >= 3 else ''
+        if item.get('blocked_tmp_slots'):
+            flag += ' 실행 자리 막힘 %d' % item['blocked_tmp_slots']
         recovery = item.get('apply_recovery')
         if recovery:
             flag += ' 자동 복구 실패 %d회' % recovery['failures']

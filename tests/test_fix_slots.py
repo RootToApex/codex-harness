@@ -16,6 +16,7 @@ from unittest import mock
 
 import harness as h
 import reconcile as r
+from tools import status_line
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,6 +51,190 @@ class FixedSlotTests(unittest.TestCase):
 
     def claim(self, job):
         return h.claim_run_slot(self.store, job)
+
+    def test_waiting_supervisors_do_not_take_poll_write_locks(self):
+        for size in (2, 2000):
+            with self.subTest(jobs=size), self.store.transaction():
+                for index in range(size):
+                    self.store.put(dict(job_id='history-%d' % index, state='closed',
+                                        created=1, instruction_hash='fixture', payload='x' * 1024))
+            occupant = self.job('occupant-%d' % size, 'running')
+            with mock.patch.object(h, 'RUN_SLOT_COUNT', 1):
+                h.claim_run_slot(self.store, occupant)
+                queued = [self.job('waiting-%d-%d' % (size, i), 'queued') for i in range(3)]
+                for job in queued:
+                    self.store.patch(job['job_id'], max_workers=None)
+                ready = threading.Barrier(4)
+                finish = threading.Event()
+                traces = []
+                def sleep(_):
+                    ready.wait(timeout=15)
+                    if not finish.wait(15):
+                        raise AssertionError('collector did not finish')
+                def wait(job):
+                    store = h.Store()
+                    statements = []
+                    store.db.set_trace_callback(statements.append)
+                    try:
+                        h.supervise(store, job['job_id'])
+                    finally:
+                        traces.append(statements)
+                        store.db.close()
+                # Keep the collector's clock real; only supervisor waiting is coordinated.
+                clock = mock.Mock(wraps=time)
+                clock.sleep = sleep
+                with mock.patch.object(h.coalition, 'launchctl', return_value=h.subprocess.CompletedProcess([], 0, '', '')), \
+                     mock.patch.object(h, 'time', clock), \
+                     mock.patch.object(h.coalition, 'identity', return_value={
+                         'host': h.coalition.host(), 'boot': 'fixed-slots-test-boot',
+                         'coalition': 42, 'label': 'fixture'}), \
+                     mock.patch.object(h, 'execute') as execute, \
+                     concurrent.futures.ThreadPoolExecutor(max_workers=3) as workers:
+                    futures = [workers.submit(wait, job) for job in queued]
+                    try:
+                        ready.wait(timeout=15)
+                        self.store.db.execute('PRAGMA busy_timeout=100')
+                        finished = self.job('finished-%d' % size, 'failed')
+                        tmp = h.allocate_run_tmp(self.store, finished,
+                                                 self.store.run(finished['latest_run_id']), 'worker')
+                        h.reconcile_stage(self.store, 4, time.monotonic() + 4)
+                        self.assertFalse(tmp.exists())
+                    finally:
+                        for job in queued:
+                            self.store.patch(job['job_id'], state='cancelled')
+                        finish.set()
+                    for future in futures:
+                        future.result(timeout=15)
+                    execute.assert_not_called()
+                # Only initial supervisor registration may acquire a write lock.
+                self.assertEqual([sql.count('BEGIN IMMEDIATE') for sql in traces], [1, 1, 1])
+                self.store.patch(occupant['job_id'], state='failed')
+                lease = next(row for row in h.resource_status(self.store, occupant) if row['kind'] == 'tmp_slot')
+                r.reconcile_resource(self.store, lease['id'], time.monotonic() + 4)
+
+    def test_orphan_slot_recovery_preserves_leases_references_and_recent_files(self):
+        parent = h.run_tmp_parent()
+        h.prepare_run_tmp_slots(parent)
+        paths = []
+        old = time.time() - 2 * 86400
+        for slot in h.run_tmp_slots(parent)[:10]:
+            path = slot / 't-0123456789abcdef'
+            brain = path / 'brain-bin'
+            brain.mkdir(parents=True, mode=0o700)
+            path.chmod(0o700)
+            for name in ('request', 'response'):
+                os.mkfifo(brain / name, 0o600)
+                os.utime(brain / name, (old, old))
+            os.utime(brain, (old, old))
+            os.utime(path, (old, old))
+            paths.append(path)
+        (paths[1].parent / h.RUN_SLOT_LEASE).write_text('another-store')
+        job = self.job('record', 'failed')
+        h.plan_resource(self.store, job, job['latest_run_id'], 'temporary',
+                        {'path': str(paths[2])})
+        self.store.patch_run(job['latest_run_id'], temporary_dirs=[{'path': str(paths[3])}])
+        released = h.plan_resource(self.store, job, job['latest_run_id'], 'temporary', {'path': str(paths[9])})
+        r.resource_state(self.store, released, 'released')
+        waiting = self.job('blocked', 'queued')
+        os.utime(paths[4] / 'brain-bin/request', None)
+        def probe(command, **kwargs):
+            if str(paths[5]) in command:
+                return h.subprocess.CompletedProcess(command, 0, 'p123\n', '')
+            if str(paths[6]) in command:
+                return h.subprocess.CompletedProcess(command, 1, '', 'permission denied')
+            if str(paths[7]) in command:
+                os.utime(paths[7] / 'brain-bin/request', None)
+            if str(paths[8]) in command:
+                self.store.patch_run(job['latest_run_id'], late_reference=str(paths[8]))
+            return h.subprocess.CompletedProcess(command, 1, '', '')
+        with mock.patch.object(h.coalition, 'launchctl', return_value=h.subprocess.CompletedProcess([], 0, '', '')), \
+             mock.patch.object(h.subprocess, 'run', side_effect=probe):
+            h.reconcile_stage(self.store, 4, time.monotonic() + 4)
+        self.assertFalse(paths[0].exists())
+        self.assertTrue(all(path.exists() for path in paths[1:]))
+        self.assertEqual((paths[1].parent / h.RUN_SLOT_LEASE).read_text(), 'another-store')
+        waiting = self.store.get(waiting['job_id'])
+        self.assertTrue(all(not (path.parent / h.RUN_SLOT_LEASE).exists()
+                            for index, path in enumerate(paths) if index != 1))
+        self.assertEqual(waiting['blocked_tmp_slots'], 9)
+        item = h.lc.obligation_item(waiting, '내 작업')
+        self.assertIn('실행 자리 막힘 9', h.lc.describe([item]))
+        self.assertIn('실행 자리 막힘 9', status_line.render(status_line.collect()))
+
+    def test_supervisor_race_keeps_enqueue_order_and_worker_limit(self):
+        jobs = [self.job('later', 'queued'), self.job('first', 'queued')]
+        for job, sequence in zip(jobs, (2, 1)):
+            self.store.patch(job['job_id'], max_workers=1, enqueue_seq=sequence)
+        ready = threading.Barrier(2)
+        started, finish = threading.Event(), threading.Event()
+        executed = []
+        def execute(store, job):
+            executed.append(job['job_id'])
+            started.set()
+        def wait(job):
+            store = h.Store()
+            try:
+                ready.wait(timeout=10)
+                h.supervise(store, job['job_id'])
+            finally:
+                store.db.close()
+        clock = mock.Mock(wraps=time)
+        clock.sleep = lambda _: finish.wait(.01)
+        with mock.patch.object(h, 'time', clock), \
+             mock.patch.object(h, 'execute', side_effect=execute), \
+             mock.patch.object(h.coalition, 'identity', return_value={
+                 'host': 'fixture', 'boot': 'fixed-slots-test-boot', 'coalition': 42, 'label': 'fixture'}), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+            futures = [workers.submit(wait, job) for job in jobs]
+            try:
+                self.assertTrue(started.wait(10))
+                self.assertEqual(executed, ['first'])
+                self.assertEqual(self.store.get('later')['state'], 'queued')
+                self.assertEqual(self.store.db.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0], 1)
+            finally:
+                self.store.patch('later', state='cancelled')
+                finish.set()
+            for future in futures:
+                future.result(timeout=10)
+
+    def test_dispatch_retries_if_queue_changes_after_read(self):
+        job = self.job('surveyed', 'queued')
+        self.store.patch(job['job_id'], max_workers=1, enqueue_seq=2)
+        prepare = h.prepare_run_tmp_slots
+        def change_queue(parent):
+            prepare(parent)
+            earlier = self.job('earlier', 'queued')
+            self.store.patch(earlier['job_id'], max_workers=1, enqueue_seq=1)
+        def waiting(_):
+            self.assertEqual(self.store.get(job['job_id'])['state'], 'queued')
+            self.assertNotIn('tmp_slot', self.store.run(job['latest_run_id']))
+            self.store.patch(job['job_id'], state='cancelled')
+        with mock.patch.object(h, 'prepare_run_tmp_slots', side_effect=change_queue), \
+             mock.patch.object(h.time, 'sleep', side_effect=waiting), \
+             mock.patch.object(h.coalition, 'identity', return_value={
+                 'host': 'fixture', 'boot': 'fixed-slots-test-boot', 'coalition': 42, 'label': 'fixture'}), \
+             mock.patch.object(h, 'execute') as execute:
+            h.supervise(self.store, job['job_id'])
+        execute.assert_not_called()
+
+    def test_dispatch_claims_despite_unrelated_write_after_read(self):
+        job = self.job('busy-ledger', 'queued')
+        self.store.patch(job['job_id'], max_workers=1, enqueue_seq=1)
+        other = self.job('unrelated', 'review_ready')
+        prepare = h.prepare_run_tmp_slots
+        def unrelated_write(parent):
+            prepare(parent)
+            self.store.patch(other['job_id'], summary='progress')  # e.g. a running job's event
+        def waiting(_):
+            self.store.patch(job['job_id'], state='cancelled')
+        with mock.patch.object(h, 'prepare_run_tmp_slots', side_effect=unrelated_write), \
+             mock.patch.object(h.time, 'sleep', side_effect=waiting), \
+             mock.patch.object(h.coalition, 'identity', return_value={
+                 'host': 'fixture', 'boot': 'fixed-slots-test-boot', 'coalition': 42, 'label': 'fixture'}), \
+             mock.patch.object(h, 'execute') as execute:
+            h.supervise(self.store, job['job_id'])
+        execute.assert_called_once()
+        self.assertEqual(self.store.get(job['job_id'])['state'], 'running')
 
     def test_worker_and_check_filesystem_profiles(self):
         job = self.job('profile')

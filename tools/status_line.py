@@ -219,6 +219,8 @@ def collect(session_id=None):
                 continue
             if job.get('remote_managed'):
                 continue
+            if status == 'queued' and type(job.get('blocked_tmp_slots')) is int:
+                result['blocked_tmp_slots'] = max(result.get('blocked_tmp_slots', 0), job['blocked_tmp_slots'])
             if job.get('remote_error'):
                 result['remote_error'] = '원격 미확인(마지막 확인 시각: %s)' % job.get('last_checked')
             owner = job.get('responsible', {})
@@ -280,7 +282,7 @@ def render(result):
     notice = ' · 종료훅 오류' if result.get('stop_hook_error') else ''
     if result.get('cli_version_warning'):
         notice += ' · ' + result['cli_version_warning']
-    if not any(counts.values()) and not any(result.get(k, 0) for k in ('owner', 'cleanup_failed', 'storage_failed','remote_unconfirmed','remote_error')):
+    if not any(counts.values()) and not any(result.get(k, 0) for k in ('owner', 'cleanup_failed', 'storage_failed','remote_unconfirmed','remote_error', 'blocked_tmp_slots')):
         if result.get('error'):
             return 'Codex ?' + notice
         return 'Codex' + notice if notice else ''
@@ -292,6 +294,8 @@ def render(result):
     if not any(counts.values()):
         text += '0'
     text += ' · 주인 없음 %d(고아 %d) · 원격미확정 %d · 정리실패 %d' % (result.get('owner', 0), result.get('orphaned', 0), result.get('remote_unconfirmed',0), result.get('cleanup_failed', 0))
+    if result.get('blocked_tmp_slots'):
+        text += ' · 실행 자리 막힘 %d' % result['blocked_tmp_slots']
     if result.get('remote_error'):
         text += ' · ' + result['remote_error']
     if result.get('storage_failed'):

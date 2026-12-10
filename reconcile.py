@@ -667,6 +667,117 @@ def release_run_slot(store, res):
     resource_state(store, res['id'], 'released')
 
 
+def old_orphan_tree(path, cutoff, deadline):
+    """Inspect ages through directory descriptors without following child links."""
+    def old(fd):
+        retention.check_deadline(deadline)
+        if os.fstat(fd).st_mtime > cutoff:
+            return False
+        for name in os.listdir(fd):
+            retention.check_deadline(deadline)
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if info.st_mtime > cutoff or stat.S_ISLNK(info.st_mode):
+                return False
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    if not os.path.samestat(info, os.fstat(child)) or not old(child):
+                        return False
+                finally:
+                    os.close(child)
+        return True
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return old(fd)
+    finally:
+        os.close(fd)
+
+
+def reconcile_orphan_slot(store, slot, deadline):
+    """Fence an unrecorded slot before deleting old contents; uncertainty preserves it."""
+    try:
+        if slot.parent.parent.resolve(strict=True) != slot.parent.parent:
+            raise OSError('임시 상위 경로 교체')
+        h._tmp_parent_stat(slot.parent)
+        observed = h._tmp_stat(slot)
+        names = os.listdir(slot)
+    except FileNotFoundError:
+        return
+    if not names or h.RUN_SLOT_LEASE in names:
+        return
+    if any(not h.SHORT_RUN_TMP_NAME.fullmatch(name) for name in names):
+        return
+    cutoff = time.time() - 86400
+    candidates = []
+    for name in names:
+        path = slot / name
+        info = h._tmp_stat(path)
+        if not old_orphan_tree(path, cutoff, deadline):
+            return
+        candidates.append((path, info))
+    generation = store.db.execute('SELECT generation FROM meta WHERE id=1').fetchone()[0]
+    # Released records also protect paths; another store's live use is fenced by .lease.
+    for raw, in store.db.execute('SELECT identity FROM resources UNION ALL SELECT details FROM resources '
+                                 'UNION ALL SELECT data FROM runs'):
+        retention.check_deadline(deadline)
+        try:
+            values = [json.loads(raw)] if raw else []
+        except ValueError:
+            if not raw.startswith('/'):
+                raise OSError('자원·실행 경로 참조 해석 불가') from None
+            values = [raw]
+        while values:
+            value = values.pop()
+            if isinstance(value, dict):
+                values.extend(value.values())
+            elif isinstance(value, list):
+                values.extend(value)
+            elif isinstance(value, str) and value.startswith('/'):
+                path = Path(os.path.normpath(value))
+                if path == slot or slot in path.parents or path in slot.parents:
+                    return
+    for path, _ in candidates:
+        result = h.subprocess.run(['/usr/sbin/lsof', '-nP', '-F', 'p', '+D', str(path)],
+                                  capture_output=True, text=True,
+                                  timeout=min(command_timeout(), max(.001, deadline - time.monotonic())))
+        if result.returncode != 1 or result.stdout or result.stderr:
+            raise OSError('미기록 임시 폴더의 열린 프로세스 없음 확인 불가: ' + str(path))
+    fd = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    lease = None
+    try:
+        if not os.path.samestat(os.fstat(fd), observed):
+            raise OSError('임시 슬롯 교체')
+        with store.transaction():
+            if store.db.execute('SELECT generation FROM meta WHERE id=1').fetchone()[0] != generation:
+                return
+            try:
+                marker = os.open(h.RUN_SLOT_LEASE, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                 0o600, dir_fd=fd)
+            except FileExistsError:
+                return
+            with os.fdopen(marker, 'wb') as stream:
+                lease = os.fstat(stream.fileno())
+                stream.write(('reconcile-' + uuid.uuid4().hex).encode())
+        for path, info in candidates:
+            retention.check_deadline(deadline)
+            if not os.path.samestat(slot.lstat(), observed):
+                raise OSError('임시 슬롯 교체')
+            if store.db.execute('SELECT generation FROM meta WHERE id=1').fetchone()[0] != generation:
+                return
+            if not old_orphan_tree(path, cutoff, deadline):
+                return
+            remove_tree_incremental(path, deadline, expected=info)
+    finally:
+        try:
+            if lease is not None:
+                current = os.stat(h.RUN_SLOT_LEASE, dir_fd=fd, follow_symlinks=False)
+                if not os.path.samestat(current, lease):
+                    raise OSError('회수 대여 표시 교체')
+                os.unlink(h.RUN_SLOT_LEASE, dir_fd=fd)
+        finally:
+            os.close(fd)
+
+
 def reconcile_resource(store, rid, deadline):
     res=resource(store,rid)
     if res['state']=='released' or retire_foreign_resources(store, res) or not run_finished(store,res):
@@ -901,8 +1012,25 @@ def reconcile_stage(store, stage, deadline):
                 signal.setitimer(signal.ITIMER_REAL,max(.001,deadline-time.monotonic()))
             registrations=registered_runs(store)
             items+=list(registrations)
+            slots = {'orphan-slot:' + slot.name: slot for slot in h.run_tmp_slots(h.run_tmp_parent())}
+            items += list(slots)
+            items.append('slot-status')
             def attempt(key,end):
-                if key in registrations:
+                if key == 'slot-status':
+                    blocked = h.unavailable_tmp_slots(store)
+                    count = sum(1 if 'slot' in row else h.RUN_SLOT_COUNT for row in blocked)
+                    queued = [row[0] for row in store.db.execute("SELECT job_id FROM jobs WHERE state='queued'")]
+                    for job_id in queued:
+                        retention.check_deadline(end)
+                        job = store.get(job_id)
+                        if job.get('blocked_tmp_slots', 0) != count:
+                            with store.transaction():
+                                job = store.get(job_id)
+                                if job['state'] == 'queued':
+                                    store.patch(job_id, blocked_tmp_slots=count)
+                elif key in slots:
+                    reconcile_orphan_slot(store, slots[key], end)
+                elif key in registrations:
                     reconcile_registration(store,key,registrations[key])
                 else:
                     fn(store,key,end)

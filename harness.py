@@ -2489,6 +2489,19 @@ def spawn_supervisor(store, job):
         raise HarnessError('launchctl bootstrap: ' + result.stderr, 1, job['job_id'])
 
 
+def my_turn(store, job):
+    """First queued job under the worker limit, from two indexed-column queries."""
+    limit = job['max_workers']
+    if limit is None:
+        return True
+    first = store.db.execute("SELECT job_id FROM jobs WHERE state='queued' "
+                             "ORDER BY COALESCE(enqueue_seq,0),created,job_id LIMIT 1").fetchone()
+    occupied = store.db.execute('SELECT count(*) FROM jobs WHERE state IN (' +
+                                ','.join('?' for _ in OCCUPIES_SLOT) + ')',
+                                tuple(OCCUPIES_SLOT)).fetchone()[0]
+    return bool(first) and first[0] == job['job_id'] and occupied < limit
+
+
 def supervise(store, job_id, run_id=None):
     lock = store.root / 'jobs' / job_id / 'supervisor.lock'
     with file_lock(lock, blocking=False) as owned:
@@ -2515,19 +2528,37 @@ def supervise(store, job_id, run_id=None):
                              (json.dumps(me),run_id))
         try:
             while True:
-                with store.transaction():
-                    job = store.get(job_id)
-                    if job['latest_run_id'] != run_id or job['state'] != 'queued' or job.get('supervisor') != me:
-                        return
-                    rows = store.jobs()
-                    occupied = sum(j['state'] in OCCUPIES_SLOT for j in rows)
-                    first = next((j['job_id'] for j in rows if j['state'] == 'queued'), None)
-                    limit = job['max_workers']
-                    if (limit is None or (first == job_id and occupied < limit)) and claim_run_slot(store, job):
-                        job.update(state='running', reason='실행 중')
-                        store.put(job)
-                        break
-                time.sleep(0.1)
+                job = store.get(job_id)
+                if job['latest_run_id'] != run_id or job['state'] != 'queued' or job.get('supervisor') != me:
+                    return
+                if my_turn(store, job):
+                    parent = run_tmp_parent(job.get('supervisor_environment'))
+                    prepare_run_tmp_slots(parent)
+                    borrowed = borrowed_tmp_slots(store)
+                    available = False
+                    for slot in run_tmp_slots(parent):
+                        if slot in borrowed:
+                            continue
+                        try:
+                            _tmp_stat(slot)
+                            available = not os.listdir(slot)
+                        except (OSError, HarnessError):
+                            continue
+                        if available:
+                            break
+                    if available:
+                        with store.transaction():
+                            # Recheck the turn under the write lock; claim_run_slot rechecks the slot.
+                            # Comparing the whole-ledger generation instead would starve waiters
+                            # while running jobs keep writing.
+                            job = store.get(job_id)
+                            if (job['latest_run_id'] == run_id and job['state'] == 'queued' and
+                                    job.get('supervisor') == me and my_turn(store, job) and
+                                    claim_run_slot(store, job)):
+                                job.update(state='running', reason='실행 중')
+                                store.put(job)
+                                break
+                time.sleep(0.5)
         except (HarnessError, OSError) as exc:
             supervisor_failed(store, job, str(exc))
             raise
