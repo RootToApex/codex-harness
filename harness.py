@@ -35,6 +35,7 @@ import fcntl
 import lifecycle as lc
 import coalition
 import apply_v2
+import content_gate
 import migration
 import brain_search
 import retention
@@ -383,7 +384,7 @@ def instruction(path):
     if obj['mode'] == 'research' and obj['write_scope']:
         raise HarnessError('조사 write_scope는 빈 목록; 보고는 마지막 답, 상세는 실행별 산출물 폴더', 4)
     for key, val in obj.items():
-        if isinstance(val, list) and not val and key not in ('related_decisions', 'read_exclude') and not obj['empty_reasons'].get(key):
+        if isinstance(val, list) and not val and key not in ('related_decisions', 'read_exclude', 'content_exempt') and not obj['empty_reasons'].get(key):
             raise HarnessError('빈 목록 이유 필요: ' + key, 2)
     seen = set()
     for check in obj['checks']:
@@ -2738,6 +2739,12 @@ def summary(store, job):
     if run.get('tmp_slot'):
         value['tmp_slot'] = Path(run['tmp_slot']['path']).name
     value['read_exclude'] = job.get('instruction', {}).get('read_exclude', [])
+    if job.get('bundle_path') and job.get('preservation', {}).get('ok'):
+        try:
+            value['content_check'] = content_gate.inspect(job, checked_bundle(job))
+        except (HarnessError, OSError, ValueError, KeyError, TypeError):
+            value['content_check'] = dict(ok=False, violations=[], exemptions=[],
+                                          config_hash=None, error='내용 검사 변경 묶음 확인 실패')
     if 'changed_paths' in run:
         value['changed_paths'] = run['changed_paths']
         value['excluded_secrets'] = []
@@ -3494,6 +3501,13 @@ def check_directory_identity(path, record, *, job_id=None, record_current=False)
         return record if 'volume_uuid' in record else folder_identity_record(path, info)
 
 
+def check_content(job, bundle):
+    result = content_gate.inspect(job, bundle)
+    if not result['ok']:
+        raise HarnessError(content_gate.rejection(result), 4, job['job_id'])
+    return result
+
+
 def apply_job(store, job_id, reviewed_hash, verification, *, partial=False, remaining=None, note=None, keep_current=False, ack_files=None, **request):
     options = dict(reviewed_hash=reviewed_hash, verification=str(verification) if verification else None,
                    partial=partial, remaining=remaining, note=note, keep_current=keep_current, ack_files=ack_files)
@@ -3519,6 +3533,7 @@ def apply_job(store, job_id, reviewed_hash, verification, *, partial=False, rema
             raise HarnessError('미검토 또는 검토 지문 불일치', 4, job_id)
         bundle = checked_bundle(job)
         apply_v2.preflight(Path(job['target_dir']), bundle['entries'])
+        check_content(job, bundle)
     action = lambda: summary(store, store.get(job_id))
     result, code, token = accept_request(store, 'apply', job_id, options, action, external=True, prepare=prepare, **request)
     if token is None:
@@ -3538,6 +3553,8 @@ def recover_apply(store, job_id, direction, **request):
             raise HarnessError('복구 방향 필요', 2, job_id)
         bundle = checked_bundle(job)
         apply_v2.preflight(Path(job['target_dir']), bundle['entries'])
+        if direction == 'forward':
+            check_content(job, bundle)
     action = lambda: summary(store, store.get(job_id))
     result, code, token = accept_request(store, 'recover-apply', job_id, options, action, external=True, prepare=prepare, **request)
     if token is None:

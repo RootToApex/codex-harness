@@ -133,6 +133,7 @@ def exclude_held(j):
 
 def create_journal(store, job, token, records, options):
     bundle = h.checked_bundle(job)
+    content_check = (h.check_content(job, bundle) if options.get('direction') != 'rollback' else None)
     root = Path(job['target_dir'])
     target_identity = h.check_directory_identity(root, job['target_identity'],
                                                  job_id=job['job_id'], record_current=True)
@@ -147,7 +148,7 @@ def create_journal(store, job, token, records, options):
              approved=not options.get('direction'), legacy_suspect=False,
              bundle_hash=job['change_hash'], file_count=len(bundle['entries']), target_dir=str(root),
              target_identity=target_identity, held_root=str(held), created_parents=[],
-             verification=records, disposition=options, files=[],
+             verification=records, disposition=options, files=[], content_check=content_check,
              legacy_readonly=bool(job.get('legacy_suspect') and job['state']=='apply_interrupted' and not options.get('direction')))
     if old:
         j.update(approved=old['approved'], legacy_suspect=old['legacy_suspect'],
@@ -369,6 +370,13 @@ def run_file(store, j, f, e):
 
 
 def run(store, job, j, bundle):
+    if j['direction'] != 'rollback':
+        j['content_check'] = h.content_gate.inspect(job, bundle)
+        save(j)
+        if not j['content_check']['ok']:
+            return dict(state='apply_interrupted', reason=h.content_gate.rejection(j['content_check']),
+                        apply_result=dict(ok=False, journal_path=j['journal_path'],
+                                          content_check=j['content_check'])), 4
     try:
         h.check_directory_identity(j['target_dir'], j['target_identity'])
     except (OSError, h.HarnessError):
@@ -412,6 +420,7 @@ def run(store, job, j, bundle):
     else:
         state, reason, code = 'apply_interrupted', '적용 충돌 또는 중단: recover-apply 필요', 4
     result = dict(ok=state=='applied', attempt=j['attempt'], lineage_id=j['lineage_id'],
+                  content_check=j.get('content_check'),
                   journal_path=j['journal_path'], held_root=j['held_root'], conflicts=conflicts,
                   paths=[f['path'] for f in j['files']],
                   conflict_paths=[p for f in j['files'] for p in f['conflict_paths']])

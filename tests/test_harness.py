@@ -94,6 +94,7 @@ class HarnessTests(unittest.TestCase):
                         HARNESS_WORKER_HOME=str(self.base / 'worker'),
                         HARNESS_CODEX_CMD=json.dumps([sys.executable, str(ROOT / 'tests/fake_codex.py')]),
                         HARNESS_TMP_BASE=str(self.base), HARNESS_IDLE_TIMEOUT='2', HARNESS_TOTAL_TIMEOUT='5',
+                        HARNESS_CONTENT_RULES=str(self.base / 'content-rules.json'),
                         FAKE_CODEX_TRACE=str(self.trace), FAKE_CODEX_SCENARIO='normal', GIT_CEILING_DIRECTORIES=str(self.base),
                         PYTHONDONTWRITEBYTECODE='1')
         for key in ('HARNESS_MAX_WORKERS',):

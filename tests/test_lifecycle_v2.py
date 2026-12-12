@@ -585,5 +585,203 @@ class WaitPublicationTests(unittest.TestCase):
         self.assertEqual(self.sleep.call_count, 2)
 
 
+class ContentGateTests(unittest.TestCase):
+    setUp = fixtures.HarnessTests.setUp
+    tearDown = fixtures.HarnessTests.tearDown
+    cli = fixtures.HarnessTests.cli
+    start = fixtures.HarnessTests.start
+    wait = fixtures.HarnessTests.wait
+    db_job = fixtures.HarnessTests.db_job
+    db_run = fixtures.HarnessTests.db_run
+    review = fixtures.HarnessTests.review
+    store = LifecycleCommandTests.store
+
+    def prepare_bundle(self, text, name='doc.txt', before='original\n', scenario='normal'):
+        import base64
+        self.env['HARNESS_CONTENT_RULES'] = str(self.base / 'content-rules.json')
+        (self.target / name).write_text(before)
+        self.doc.update(read_scope=['.'], write_scope=['.'])
+        job_id = self.start(scenario)
+        self.wait(job_id)
+        store = self.store()
+        job = store.get(job_id)
+        old = h.read_entry(self.target, name)
+        new = dict(old, content=base64.b64encode(text.encode()).decode(), sha256=h.digest(text.encode()))
+        bundle = h.read_json(job['bundle_path'])
+        (self.target / 'safe.txt').write_text('safe before\n')
+        safe = h.read_entry(self.target, 'safe.txt')
+        changed = dict(safe, content=base64.b64encode(b'safe after\n').decode(),
+                       sha256=h.digest(b'safe after\n'))
+        bundle['entries'] = [dict(path='safe.txt', before=safe, after=changed),
+                             dict(path=name, before=old, after=new)]
+        bundle['violations'] = []
+        h.save_json(job['bundle_path'], bundle)
+        fingerprint = h.digest(h.canonical(bundle))
+        store.patch(job_id, change_hash=fingerprint, reviewed_hash=fingerprint,
+                    scope_check=dict(ok=True, violations=[]))
+        return store, store.get(job_id), bundle
+
+    def test_each_category_rejects_before_any_target_write(self):
+        cases = [('record_id', 'DEC-' + '123'),
+                 ('personal_path', '/Users/' + 'fixture-user/document'),
+                 ('device', 'MacBook'), ('private_term', 'fixture-confidential-word'),
+                 ('ai_tool', 'OpenAI')]
+        for category, text in cases:
+            with self.subTest(category=category):
+                store, job, bundle = self.prepare_bundle(text + '\n')
+                h.save_json(self.base / 'content-rules.json', dict(private_terms=[cases[3][1]]))
+                before = {p.name: p.read_bytes() for p in self.target.iterdir() if p.is_file()}
+                value, code = h.apply_job(store, job['job_id'], job['change_hash'], None,
+                                         request_id='reject-' + category)
+                self.assertEqual(code, 4)
+                self.assertIn('doc.txt:1:' + category, value['reason'])
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.target.iterdir() if p.is_file()})
+                self.assertEqual(value['content_check']['violations'][0]['category'], category)
+                if category == 'private_term':
+                    self.assertNotIn(text, json.dumps(value))
+                    for table in ('jobs', 'requests'):
+                        rows = store.db.execute('SELECT * FROM ' + table).fetchall()
+                        self.assertNotIn(text, str([tuple(row) for row in rows]))
+
+    def test_baseline_lines_and_code_model_names_are_allowed(self):
+        for name, before, after in [('doc.txt', 'OpenAI\n', 'new\nOpenAI\nOpenAI\n'),
+                                    ('model.py', 'original\n', 'MODEL = "OpenAI"\n')]:
+            with self.subTest(name=name):
+                store, job, _ = self.prepare_bundle(after, name, before)
+                preview = h.summary(store, job)['content_check']
+                self.assertTrue(preview['ok'])
+                value, code = h.apply_job(store, job['job_id'], job['change_hash'], None,
+                                         request_id='allowed-' + name)
+                self.assertEqual(code, 0)
+                self.assertEqual((self.target / name).read_text(), after)
+
+    def test_result_preview_missing_config_and_bad_config(self):
+        store, job, _ = self.prepare_bundle('clean\nMac mini\n')
+        value = h.summary(store, job)['content_check']
+        self.assertEqual(value['violations'], [dict(path='doc.txt', line=2, category='device')])
+        self.assertIsNone(value['config_hash'])
+        rules = self.base / 'content-rules.json'
+        for raw in ('{', '[]', '{"private_terms":"bad"}', '{"unknown":[]}'):
+            rules.write_text(raw)
+            value, code = h.apply_job(store, job['job_id'], job['change_hash'], None,
+                                     request_id='invalid-' + str(len(raw)))
+            self.assertEqual(code, 4)
+            self.assertFalse(value['content_check']['ok'])
+            self.assertEqual((self.target / 'doc.txt').read_text(), 'original\n')
+
+    def test_local_and_instruction_exemptions_are_recorded(self):
+        for source in ('local', 'instruction'):
+            with self.subTest(source=source):
+                store, job, _ = self.prepare_bundle('MacBook\n')
+                exception = dict(category='device', reason='제품 설명에 필요')
+                if source == 'local':
+                    h.save_json(self.base / 'content-rules.json',
+                                dict(exempt={str(self.target): [exception]}))
+                else:
+                    (self.base / 'content-rules.json').unlink(missing_ok=True)
+                    job['instruction']['content_exempt'] = [exception]
+                    store.put(job)
+                expected = [dict(exception, source=source)]
+                self.assertEqual(h.summary(store, job)['content_check']['exemptions'], expected)
+                value, code = h.apply_job(store, job['job_id'], job['change_hash'], None,
+                                         request_id='exempt-' + source)
+                self.assertEqual(code, 0)
+                journal = h.read_json(value['apply_result']['journal_path'])
+                self.assertEqual(journal['content_check']['exemptions'], expected)
+                self.assertEqual(value['apply_result']['content_check']['exemptions'], expected)
+
+    def test_invalid_exemptions_fail_schema_and_apply(self):
+        schema = h.read_json(ROOT / 'schemas/instruction.schema.json')
+        h.validate_schema(dict(self.doc, content_exempt=[]), schema, instruction_schema=True)
+        for exception in (dict(category='device', reason=' '),
+                          dict(category='private_term', reason='forbidden')):
+            with self.subTest(exception=exception):
+                doc = dict(self.doc, content_exempt=[exception])
+                with self.assertRaises(h.HarnessError):
+                    h.validate_schema(doc, schema, instruction_schema=True)
+        store, job, _ = self.prepare_bundle('safe\n')
+        h.save_json(self.base / 'content-rules.json',
+                    dict(exempt={str(self.target): [dict(category='device', reason=' ')]}))
+        _, code = h.apply_job(store, job['job_id'], job['change_hash'], None,
+                              request_id='empty-local-reason')
+        self.assertEqual(code, 4)
+
+    def test_partial_uses_the_gate(self):
+        store, job, _ = self.prepare_bundle('MacBook\n', scenario='partial')
+        value, code = h.apply_job(store, job['job_id'], job['change_hash'], None,
+                                 partial=True, remaining='dropped', note='부분 채택',
+                                 request_id='partial-content')
+        self.assertEqual(code, 4)
+        self.assertIn('doc.txt:1:device', value['reason'])
+        self.assertEqual((self.target / 'doc.txt').read_text(), 'original\n')
+
+    def test_local_private_exemption_and_redacted_reason(self):
+        word = 'fixture-private-vocabulary'
+        store, job, _ = self.prepare_bundle(word + '\n')
+        h.save_json(self.base / 'content-rules.json', dict(private_terms=[word],
+                    exempt={str(self.target): [dict(category='private_term', reason=word + ' 사용 허용')]}))
+        value, code = h.apply_job(store, job['job_id'], job['change_hash'], None,
+                                 request_id='local-private-exemption')
+        self.assertEqual(code, 0)
+        self.assertNotIn(word, json.dumps(value))
+        self.assertNotIn(word, Path(value['apply_result']['journal_path']).read_text())
+        self.assertEqual(value['content_check']['exemptions'][0]['category'], 'private_term')
+
+    def test_remote_receiver_rejects_the_same_bundle(self):
+        import remote
+        store, job, _ = self.prepare_bundle('MacBook\n')
+        store.patch(job['job_id'], remote_managed=True, fence=1)
+        job = store.get(job['job_id'])
+        payload = dict(command='apply', owner_session='fixture-session', owner_epoch=1, files={},
+                       arguments=dict(job_id=job['job_id'], request_id='remote-content',
+                                      expect_revision=job['revision'], reviewed_hash=job['change_hash']))
+        value, _ = remote.receive(store, payload)
+        self.assertEqual(value['result']['code'], 4)
+        self.assertIn('doc.txt:1:device', value['result']['reason'])
+        self.assertEqual((self.target / 'safe.txt').read_text(), 'safe before\n')
+
+    def test_recovery_rechecks_rules_and_rollback_remains_available(self):
+        store, job, bundle = self.prepare_bundle('MacBook\n')
+        rules = self.base / 'content-rules.json'
+        h.save_json(rules, dict(exempt={str(self.target): [dict(category='device', reason='제품 설명')]}))
+        def stop(event, *args):
+            if event == 'journaled':
+                raise SystemExit('fixture interruption')
+        with mock.patch.object(h.apply_v2, 'checkpoint', side_effect=stop), self.assertRaises(SystemExit):
+            h.apply_job(store, job['job_id'], job['change_hash'], None, request_id='interrupted-content')
+        rules.unlink()
+        journal = h.apply_v2.latest(store, job['job_id'])
+        journal.pop('content_check')
+        fields, code = h.apply_v2.run(store, job, journal, bundle)
+        self.assertEqual(code, 4)
+        self.assertIn('doc.txt:1:device', fields['reason'])
+        self.assertEqual((self.target / 'safe.txt').read_text(), 'safe before\n')
+        journal['direction'] = 'rollback'
+        fields, code = h.apply_v2.run(store, job, journal, bundle)
+        self.assertEqual(code, 0)
+        self.assertEqual(fields['state'], 'review_ready')
+
+    def test_document_extensions_boundaries_devices_and_binary(self):
+        import base64
+        import content_gate
+        self.env['HARNESS_CONTENT_RULES'] = str(self.base / 'content-rules.json')
+        with mock.patch.dict(os.environ, self.env):
+            h.save_json(self.base / 'content-rules.json', dict(devices=['fixture-device']))
+            def check(name, data):
+                entry = dict(kind='file', content=base64.b64encode(data).decode())
+                return content_gate.inspect(dict(target_dir=str(self.target)),
+                    dict(entries=[dict(path=name, before=None, after=entry)]))
+            for suffix in ('.md', '.rst', '.txt', '.adoc', '.MD'):
+                self.assertEqual(check('doc' + suffix, b'cLaUdE')['violations'][0]['category'], 'ai_tool')
+            self.assertTrue(check('doc.txt', b'OpenAIClient opusfile /Users/Shared/item')['ok'])
+            for text in ('Codex가 썼다', 'Claude로 검토', '(gpt-6 판정)'):
+                self.assertEqual(check('doc.md', text.encode())['violations'][0]['category'], 'ai_tool')
+            self.assertEqual(check('code.py', '결정DEC-1 참고'.encode())['violations'][0]['category'],
+                             'record_id')
+            self.assertEqual(check('code.py', b'FIXTURE-DEVICE')['violations'][0]['category'], 'device')
+            self.assertTrue(check('data.bin', b'OpenAI\0')['ok'])
+            self.assertTrue(check('data.bin', b'OpenAI\xff')['ok'])
+
+
 if __name__ == '__main__':
     unittest.main()
