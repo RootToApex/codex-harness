@@ -1,5 +1,10 @@
 """Lifecycle v2 contracts, offline and confined to temporary fixtures."""
 import contextlib
+import base64
+import gzip
+import io
+import tarfile
+import zipfile
 import json
 import os
 from pathlib import Path
@@ -643,6 +648,33 @@ class ContentGateTests(unittest.TestCase):
                         rows = store.db.execute('SELECT * FROM ' + table).fetchall()
                         self.assertNotIn(text, str([tuple(row) for row in rows]))
 
+    def test_archive_apply_rejection_and_unchecked_journal(self):
+        word = 'fixture-private-word'
+        for suffix, kind in [('zip', 'zip'), ('tar.gz', 'w:gz')]:
+            with self.subTest(suffix=suffix):
+                name = 'data.' + suffix
+                store, job, bundle = self.prepare_bundle('placeholder', name)
+                data = ArchiveContentTests.archive(self, word + '.txt',
+                                                   ('DEC-' + '123\n' + word).encode(), kind)
+                bundle['entries'][1]['after'].update(content=base64.b64encode(data).decode(), sha256=h.digest(data))
+                h.save_json(job['bundle_path'], bundle)
+                fingerprint = h.digest(h.canonical(bundle))
+                store.patch(job['job_id'], change_hash=fingerprint, reviewed_hash=fingerprint)
+                h.save_json(self.base / 'content-rules.json', dict(private_terms=[word]))
+                value, code = h.apply_job(store, job['job_id'], fingerprint, None, request_id='archive-' + suffix)
+                self.assertEqual(code, 4)
+                self.assertIn(name + '![redacted].txt:1:record_id', value['reason'])
+                self.assertIn(name + '![redacted].txt:2:private_term', value['reason'])
+                self.assertNotIn(word, json.dumps(value))
+                self.assertEqual((self.target / 'safe.txt').read_text(), 'safe before\n')
+        store, job, _ = self.prepare_bundle('binary\0', 'data.bin')
+        value, code = h.apply_job(store, job['job_id'], job['change_hash'], None, request_id='unchecked')
+        self.assertEqual(code, 0)
+        expected = [dict(path='data.bin', reason='binary')]
+        self.assertEqual(value['content_check']['unchecked'], expected)
+        journal = h.read_json(value['apply_result']['journal_path'])
+        self.assertEqual(journal['content_check']['unchecked'], expected)
+
     def test_baseline_lines_and_code_model_names_are_allowed(self):
         for name, before, after in [('doc.txt', 'OpenAI\n', 'new\nOpenAI\nOpenAI\n'),
                                     ('model.py', 'original\n', 'MODEL = "OpenAI"\n')]:
@@ -781,6 +813,109 @@ class ContentGateTests(unittest.TestCase):
             self.assertEqual(check('code.py', b'FIXTURE-DEVICE')['violations'][0]['category'], 'device')
             self.assertTrue(check('data.bin', b'OpenAI\0')['ok'])
             self.assertTrue(check('data.bin', b'OpenAI\xff')['ok'])
+
+
+class ArchiveContentTests(unittest.TestCase):
+    def setUp(self):
+        self.rules = mock.patch.dict(os.environ, HARNESS_CONTENT_RULES=str(ROOT / 'tests' / 'absent-content-rules.json'))
+        self.rules.start()
+        self.addCleanup(self.rules.stop)
+
+    def archive(self, name, data, kind='zip'):
+        output = io.BytesIO()
+        if kind == 'zip':
+            with zipfile.ZipFile(output, 'w') as archive:
+                archive.writestr(name, data)
+        else:
+            with tarfile.open(fileobj=output, mode=kind) as archive:
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        return output.getvalue()
+
+    def check(self, name, data, instruction=None, config=None):
+        import content_gate
+        entry = dict(kind='file', content=base64.b64encode(data).decode())
+        with mock.patch.object(content_gate.Path, 'read_bytes', return_value=json.dumps(config or {}).encode()):
+            job = dict(job_id='fixture', target_dir='/fixture', instruction=instruction or {})
+            bundle = dict(entries=[dict(path=name, before=None, after=entry)])
+            result = content_gate.inspect(job, bundle)
+            if result['violations']:
+                with self.assertRaises(h.HarnessError) as raised:
+                    h.check_content(job, bundle)
+                self.assertEqual(str(raised.exception), content_gate.rejection(result))
+            else:
+                self.assertEqual(h.check_content(job, bundle), result)
+            return result
+
+    def test_archive_formats_and_nested_text(self):
+        for suffix, kind in [('zip', 'zip'), ('tar', 'w'), ('tar.gz', 'w:gz'),
+                             ('tgz', 'w:gz'), ('tar.bz2', 'w:bz2'), ('tar.xz', 'w:xz')]:
+            with self.subTest(suffix=suffix):
+                result = self.check('data.' + suffix, self.archive('doc.txt', b'DEC-' + b'123\n', kind))
+                self.assertEqual(result['violations'], [dict(path='data.' + suffix + '!doc.txt', line=1, category='record_id')])
+        data = self.archive('inner.tar.gz', self.archive('doc.txt', b'DEC-' + b'123', 'w:gz'))
+        self.assertFalse(self.check('outer.zip', data)['ok'])
+        self.assertFalse(self.check('third.zip', self.archive('outer.zip', data))['ok'])
+        result = self.check('fourth.zip', self.archive('third.zip', self.archive('outer.zip', data)))
+        self.assertEqual(result['unchecked'][0]['reason'], 'archive_limit')
+        self.assertFalse(self.check('doc.txt.gz', gzip.compress(b'DEC-' + b'123'))['ok'])
+
+    def test_unchecked_and_limits(self):
+        import content_gate
+        for name, data, reason in [('data.bin', b'a\0', 'binary'), ('data.dat', b'\xff', 'not_utf8'),
+                                   ('bad.zip', b'broken', 'archive_error'), ('bad.tar.gz', b'broken', 'archive_error')]:
+            with self.subTest(name=name):
+                result = self.check(name, data)
+                self.assertTrue(result['ok'])
+                self.assertEqual(result['unchecked'], [dict(path=name, reason=reason)])
+        for constant, limit in [('MAX_ARCHIVE_BYTES', 2), ('MAX_ARCHIVE_MEMBERS', 0)]:
+            with mock.patch.object(content_gate, constant, limit, create=True):
+                result = self.check('data.zip', self.archive('doc.txt', b'long text'))
+                self.assertTrue(result['ok'])
+                self.assertEqual(result['unchecked'][0]['reason'], 'archive_limit')
+
+    def test_paths_redaction_and_exemptions(self):
+        word = 'fixture-private-word'
+        config = dict(private_terms=[word])
+        result = self.check('DEC-' + '123-' + word + '.txt', b'clean', config=config)
+        self.assertEqual({v['category'] for v in result['violations']}, {'record_id', 'private_term'})
+        self.assertTrue(all(v['line'] == 0 for v in result['violations']))
+        self.assertNotIn(word, json.dumps(result))
+        data = self.archive(word + '.txt', (word + '\nDEC-' + '123').encode())
+        result = self.check('data.zip', data, config=config)
+        self.assertFalse(result['ok'])
+        self.assertNotIn(word, json.dumps(result))
+        config['exempt'] = {'/fixture': [dict(category='private_term', reason='fixture')]}
+        instruction = dict(content_exempt=[dict(category='record_id', reason='fixture')])
+        self.assertTrue(self.check('DEC-' + '123-' + word + '.zip', data, instruction, config)['ok'])
+        self.assertTrue(self.check('OpenAI.py', b'clean')['ok'])
+        self.assertFalse(self.check('OpenAI.md', b'clean')['ok'])
+
+    def test_link_encrypted_and_binary_members(self):
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode='w') as archive:
+            member = tarfile.TarInfo('link')
+            member.type = tarfile.SYMTYPE
+            member.linkname = '../../outside'
+            archive.addfile(member)
+        self.assertEqual(self.check('data.tar', output.getvalue())['unchecked'],
+                         [dict(path='data.tar!link', reason='archive_error')])
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, 'w') as archive:
+            member = zipfile.ZipInfo('link')
+            member.external_attr = 0o120777 << 16
+            archive.writestr(member, '../../outside')
+        self.assertEqual(self.check('data.zip', output.getvalue())['unchecked'],
+                         [dict(path='data.zip!link', reason='archive_error')])
+        data = bytearray(self.archive('doc.txt', b'clean'))
+        central = data.index(b'PK\x01\x02')
+        data[6] |= 1
+        data[central + 8] |= 1
+        self.assertEqual(self.check('data.zip', bytes(data))['unchecked'],
+                         [dict(path='data.zip!doc.txt', reason='archive_error')])
+        self.assertEqual(self.check('data.zip', self.archive('image.bin', b'\0'))['unchecked'],
+                         [dict(path='data.zip!image.bin', reason='binary')])
 
 
 if __name__ == '__main__':

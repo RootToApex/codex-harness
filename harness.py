@@ -2743,7 +2743,7 @@ def summary(store, job):
         try:
             value['content_check'] = content_gate.inspect(job, checked_bundle(job))
         except (HarnessError, OSError, ValueError, KeyError, TypeError):
-            value['content_check'] = dict(ok=False, violations=[], exemptions=[],
+            value['content_check'] = dict(ok=False, violations=[], unchecked=[], exemptions=[],
                                           config_hash=None, error='내용 검사 변경 묶음 확인 실패')
     if 'changed_paths' in run:
         value['changed_paths'] = run['changed_paths']
