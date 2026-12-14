@@ -500,7 +500,7 @@ class HarnessTests(unittest.TestCase):
         args = records[-1]['args']
         self.assertEqual(args[args.index('resume') + 1], first['thread_id'])
         self.assertNotIn('-C', args)
-        self.assertIn('cwd=' + json.dumps(records[-1]['cwd']), args)
+        self.assertFalse(any(arg.startswith('cwd=') for arg in args))
         self.assertTrue(records[-1]['prompt'].endswith('예, 진행합니다'))
         self.assertIn('보고 v2', records[-1]['prompt'])
         self.assertFalse((self.state / 'work' / job).exists())

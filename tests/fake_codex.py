@@ -39,8 +39,8 @@ def main():
         separator = args.index('--')
         cwd = None
         for key, value in zip(args[1:separator], args[2:separator]):
-            if key == '-c' and value.startswith('cwd='):
-                cwd = json.loads(value.split('=', 1)[1])
+            if key == '-C':
+                cwd = value
         if os.environ.get('FAKE_CODEX_TRACE'):
             with open(os.environ['FAKE_CODEX_TRACE'], 'a') as f:
                 f.write(json.dumps({'args': args, 'cwd': os.getcwd(), 'pid': os.getpid(),

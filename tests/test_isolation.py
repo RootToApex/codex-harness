@@ -41,7 +41,7 @@ class IsolationArgumentTests(unittest.TestCase):
                         ins = {'mode': mode, 'target_dir': str(target), 'read_scope': ['allowed.txt'],
                                'write_scope': ['allowed.txt'] if mode == 'edit' else []}
                         worker = h.permission_args(ins, work, outputs, state, [], Path('/private/tmp/codex-harness-policy-fixture'))
-                        expected = []
+                        expected = ['-P', 'harness', '-C', str(work)]
                         for i, arg in enumerate(worker):
                             if arg == '-c':
                                 expected.extend(['-c', worker[i + 1]])

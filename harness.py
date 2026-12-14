@@ -87,6 +87,7 @@ TRIAL_SETTINGS = {
     'shell_environment_policy.set': None,
     'shell_environment_policy.experimental_use_profile': False,
     'forced_login_method': 'chatgpt',
+    # Same working folder, now passed as -C/process cwd; the key stays so policy fingerprints match.
     'cwd': None,
     'mcp_servers.<name>.enabled': False,
 }
@@ -867,13 +868,12 @@ def permission_args(ins, work, outputs, store_root, mcp_names, tmp_dir, *, previ
         'permissions.harness.network.enabled': ins['mode'] == 'research',
         'web_search': 'live' if ins['mode'] == 'research' else 'disabled',
         'shell_environment_policy.set': model_cli_env(tmp_dir),
-        'cwd': str(work),
     })
     for name in mcp_names:
         settings['mcp_servers.' + json.dumps(name) + '.enabled'] = False
+    # The working folder is never a -c key (0.177 rejects it): new exec runs take -C,
+    # resumes and the app server inherit the process cwd, sandbox gets sandbox_args.
     if app_server:
-        # The app server gets cwd from Popen and the thread RPC.
-        settings.pop('cwd')
         settings['analytics.enabled'] = False
     args = [] if app_server else ['--ignore-user-config']
     for key, value in settings.items():
@@ -881,6 +881,13 @@ def permission_args(ins, work, outputs, store_root, mcp_names, tmp_dir, *, previ
     for feature in DISABLED_FEATURES:
         args += ['--disable', feature]
     return args
+
+
+def sandbox_args(permissions, cwd):
+    """`codex sandbox` options: the -c pairs of permission_args plus profile and folder flags."""
+    return ['-P', TRIAL_SETTINGS['default_permissions'], '-C', str(cwd),
+            *(value for i, arg in enumerate(permissions) if arg == '-c'
+              for value in (arg, permissions[i + 1]))]
 
 
 def proc_identity(pid):
@@ -1889,9 +1896,7 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
                     raise HarnessError('검사 cwd 디렉터리 없음', 4)
                 record['cwd'] = str(cwd)
                 safe_path(work, receipt.relative_to(work).as_posix())
-                configs = [value for i, arg in enumerate(permissions) if arg == '-c'
-                           for value in (arg, permissions[i + 1])]
-                configs = [('cwd=' + toml(str(cwd))) if v.startswith('cwd=') else v for v in configs]
+                configs = sandbox_args(permissions, cwd)
                 codex = job_codex_command(job)
                 cmd = [*codex, 'sandbox', *configs, '--',
                        sys.executable, '-c', CHECK_RUNNER, str(receipt), *check['command']]

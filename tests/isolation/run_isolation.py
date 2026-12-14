@@ -32,10 +32,8 @@ def sandbox_config_args(mode, target, work, outputs, state, tmp_dir, previous_ou
     """Use the worker policy verbatim, selecting only sandbox's -c pairs."""
     ins = {'mode': mode, 'target_dir': str(target), 'read_scope': ['allowed.txt'],
            'write_scope': ['allowed.txt'] if mode == 'edit' else []}
-    args = h.permission_args(ins, work, outputs, state, [], tmp_dir,
-                             previous_outputs=previous_outputs)
-    return [value for i, arg in enumerate(args) if arg == '-c'
-            for value in (arg, args[i + 1])]
+    return h.sandbox_args(h.permission_args(ins, work, outputs, state, [], tmp_dir,
+                                            previous_outputs=previous_outputs), work)
 
 
 def sandbox_command(config_args, probe, command=None, *, socket_check=False):
