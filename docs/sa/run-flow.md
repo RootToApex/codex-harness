@@ -102,4 +102,7 @@ sequenceDiagram
 - 보내기 전에 요청을 로컬에 먼저 적습니다. 응답이 끊기면 결과를 추측하지 않고 `remote_unconfirmed`로 두고(종료 코드 3),
   정리기가 같은 요청 ID로 확인하거나 다시 보냅니다. 원격은 같은 ID를 두 번 실행하지 않습니다.
 - 접수가 확정되지 않은 `start`는 `cancel-request`로 거두거나 `take-request`로 맡습니다.
+- `remote HOST status --request-id`는 원격 장부에 없으면 로컬 요청 기록에서 찾습니다. 로컬에서 처리했거나 거부한
+  `take`·`take-request`·`cancel-request` 등의 저장된 결과를 돌려주며 원격으로 보내지 않습니다. 그 요청의 작업이나 대상 요청이
+  다른 호스트에 속하거나 어느 호스트의 것인지 알 수 없으면 거부합니다.
 - `apply`는 원격 기기의 폴더를 바꿉니다. 로컬 폴더로 가져오지 않습니다.

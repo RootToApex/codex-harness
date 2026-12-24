@@ -557,6 +557,43 @@ class RemoteTests(unittest.TestCase):
         self.mutate('cancel',jid,'--reason','중단',rid='local-rejected',code=4)
         self.assertEqual(self.ledger(jid)['state'],'queued')
 
+    def test_status_by_request_id_finds_locally_handled_requests_without_transport(self):
+        import remote
+        jid = self.start()['job_id']
+        self.mode.write_text('offline')
+        self.legacy_owner(jid)
+        taken = self.mutate('take', jid, rid='local-take')
+        with self.store.transaction():
+            job = self.ledger(jid)
+            job['responsible']['epoch'] = 9
+            remote.put(self.store, 'remote_jobs', job)
+        self.mutate('cancel', jid, '--reason', '중단', rid='local-rejected', code=4)
+        found = self.cli('status', '--request-id', 'local-take')
+        self.assertEqual((found['request_id'], found['status'], found['result']['job_id']),
+                         ('local-take', 'finished', jid))
+        self.assertEqual(found['result']['responsible'], taken['responsible'])
+        rejected = self.cli('status', '--request-id', 'local-rejected')
+        self.assertTrue(rejected['result']['rejected'])
+        self.assertEqual(rejected['result']['job_id'], jid)
+        with self.store.transaction():
+            self.store.db.execute("UPDATE remote_jobs SET host='elsewhere'")
+        for rid in ('local-take', 'local-rejected'):
+            self.assertIn('호스트 불일치', self.cli('status', '--request-id', rid, code=2)['reason'])
+
+    def test_status_by_request_id_of_local_take_request_and_unattributable_requests(self):
+        self.mode.write_text('offline')
+        self.start(code=3)
+        with self.store.transaction():
+            self.store.db.execute('DELETE FROM instances')
+        h.lc.reconcile(self.store)
+        self.cli('take-request', 'start', '--request-id', 'take-req', '--expect-epoch', '2')
+        self.assertEqual(self.cli('status', '--request-id', 'take-req')['result']['request_id'], 'start')
+        with self.store.transaction():
+            self.store.db.execute("INSERT INTO requests(request_id,command,fingerprint,status,result,job_id) "
+                                  "VALUES('plain-local','start','x','finished','{\"job_id\":\"local-only\"}','local-only')")
+        for rid in ('plain-local', 'never-seen'):
+            self.assertIn('없는 원격 장부 ID', self.cli('status', '--request-id', rid, code=2)['reason'])
+
     def test_remote_hook_and_status_line_never_use_transport(self):
         import remote
         from tools import status_line

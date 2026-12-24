@@ -490,6 +490,20 @@ def reconcile(store, deadline):
     return h.reconcile_items(store,8,items,attempt,deadline)
 
 
+def local_request_status(store, host, request_id):
+    """Saved result of a request handled locally. Its host comes only from the ledger row it targeted."""
+    value = h.request_status(store,request_id)
+    result = value['result'] or {}
+    owner = value['status']!='unknown' and (
+        store.db.execute('SELECT host FROM remote_jobs WHERE job_id=?',(value['job_id'],)).fetchone() or
+        store.db.execute('SELECT host FROM remote_requests WHERE request_id=?',(result.get('request_id'),)).fetchone())
+    if not owner:
+        raise h.HarnessError('없는 원격 장부 ID',2,request_id)
+    if owner[0]!=host:
+        raise h.HarnessError('원격 호스트 불일치',2)
+    return value
+
+
 def execute(store, host, argv):
     local = None
     argv = list(argv)
@@ -525,6 +539,8 @@ def execute(store, host, argv):
         return result,0
     if args.command=='status' or args.command=='wait' or (args.command=='result' and args.reviewed is None):
         if args.command=='status' and args.request_id:
+            if not store.db.execute('SELECT 1 FROM remote_requests WHERE request_id=?',(args.request_id,)).fetchone():
+                return local_request_status(store,host,args.request_id),0
             value = get(store,'remote_requests',args.request_id)
             if value['host'] != host:
                 raise h.HarnessError('원격 호스트 불일치',2)
