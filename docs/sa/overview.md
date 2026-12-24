@@ -19,9 +19,9 @@ flowchart LR
     CLI <-->|SSH| RM["원격 하네스"]
 ```
 
-- 상주 서버가 없다. launchd가 작업마다 감독을 한 번 띄우고, 정리기를 60초마다 한 번 돌린다.
-- 원본에 쓰는 길은 `apply`·`recover-apply`와, 멈춘 적용을 이어받은 정리기뿐이다. 일꾼은 원본을 볼 수도 없다.
-- 감독은 `start`를 부른 세션이 끝나도 계속 돈다. 결과는 상태 폴더에 남는다.
+- 상주 서버가 없습니다. launchd가 작업마다 감독을 한 번 띄우고, 정리기를 60초마다 한 번 돌립니다.
+- 원본에 쓰는 길은 `apply`·`recover-apply`와, 멈춘 적용을 이어받은 정리기뿐입니다. 일꾼은 원본을 볼 수도 없습니다.
+- 감독은 `start`를 부른 세션이 끝나도 계속 돕니다. 결과는 상태 폴더에 남습니다.
 
 ## 모듈
 
@@ -43,19 +43,19 @@ flowchart LR
 
 ## 책임을 나눈 이유
 
-- **감독과 명령을 나눴다.** 명령은 접수만 하고 끝난다. 오래 걸리는 실행은 세션의 수명과 떼어 놓는다.
-- **접수를 한 트랜잭션으로 묶었다.** 접수 직후 프로세스가 죽어도 정리기가 `queued` 작업을 다시 띄운다.
-- **정리기를 따로 뒀다.** 각 명령이 뒷정리까지 맡으면 명령이 죽었을 때 치울 주체가 없다.
-- **판정은 하네스가 한다.** 일꾼의 보고는 재료일 뿐이다. 변경 목록과 검사 결과는 직접 관찰한 값을 쓴다.
+- **감독과 명령을 나눴습니다.** 명령은 접수만 하고 끝납니다. 오래 걸리는 실행은 세션의 수명과 떼어 놓습니다.
+- **접수를 한 트랜잭션으로 묶었습니다.** 접수 직후 프로세스가 죽어도 정리기가 `queued` 작업을 다시 띄웁니다.
+- **정리기를 따로 뒀습니다.** 각 명령이 뒷정리까지 맡으면 명령이 죽었을 때 치울 주체가 없습니다.
+- **판정은 하네스가 합니다.** 일꾼의 보고는 재료일 뿐입니다. 변경 목록과 검사 결과는 직접 관찰한 값을 씁니다.
 
 ## 시험 구조
 
 | 명령 | 무엇을 쓰나 |
 | --- | --- |
-| `python3 -m unittest discover -s tests -v` | 가짜 Codex CLI와 임시 폴더. 실제 `launchctl`은 막는다 |
-| `python3 tests/isolation/run_isolation.py` | 실제 Codex 샌드박스로 읽기·쓰기·네트워크 차단을 하나씩 찔러 본다 |
+| `python3 -m unittest discover -s tests -v` | 가짜 Codex CLI와 임시 폴더. 실제 `launchctl`은 막습니다 |
+| `python3 tests/isolation/run_isolation.py` | 실제 Codex 샌드박스로 읽기·쓰기·네트워크 차단을 하나씩 찔러 봅니다 |
 | `python3 tests/isolation/test_coalition.py -v` | 실제 launchd와 프로세스 묶음 |
-| `python3 tests/isolation/check_apply_volume.py --state-volume DIR` | 상태 폴더와 대상이 다른 볼륨일 때의 적용과 되돌리기. `DIR`은 저장소 안에 붙인 임시 볼륨이다 |
+| `python3 tests/isolation/check_apply_volume.py --state-volume DIR` | 상태 폴더와 대상이 다른 볼륨일 때의 적용과 되돌리기. `DIR`은 저장소 안에 붙인 임시 볼륨입니다 |
 
-아래 셋은 실제 기기 상태를 쓰므로 기본 시험에 넣지 않는다. Codex CLI를 올린 뒤에는 격리 시험을 다시 돌린다. 통과하면
-그 버전이 상태 폴더의 `codex-isolation-version.txt`에 남는다.
+아래 셋은 실제 기기 상태를 쓰므로 기본 시험에 넣지 않습니다. Codex CLI를 올린 뒤에는 격리 시험을 다시 돌립니다. 통과하면
+그 버전이 상태 폴더의 `codex-isolation-version.txt`에 남습니다.

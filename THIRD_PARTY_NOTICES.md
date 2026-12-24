@@ -1,6 +1,6 @@
 # 외부 저작물 고지
 
-`worker_home/AGENTS.md` 의 일부 규칙과 `docs/` 의 명령 출력 하나는 아래 저작물에서 옮겼다. 원문의 허가 고지를 함께 싣는다.
+`worker_home/AGENTS.md` 의 일부 규칙과 `docs/` 의 명령 출력 하나는 아래 저작물에서 옮겼습니다. 원문의 허가 고지를 함께 싣습니다.
 
 ## DietrichGebert/ponytail
 
@@ -35,11 +35,11 @@ SOFTWARE.
 
 https://github.com/openai/codex
 
-`docs/cli-0.162.1-tool-controls.txt` 는 Codex CLI 0.162.1 의 도움말과 기능 목록 출력이다. 시험이 기능 이름을 대조하는 데 쓴다.
-Copyright 2025 OpenAI. Apache License 2.0, 전문은 https://github.com/openai/codex/blob/main/LICENSE 에 있다.
+`docs/cli-0.162.1-tool-controls.txt` 는 Codex CLI 0.162.1 의 도움말과 기능 목록 출력입니다. 시험이 기능 이름을 대조하는 데 씁니다.
+Copyright 2025 OpenAI. Apache License 2.0, 전문은 https://github.com/openai/codex/blob/main/LICENSE 에 있습니다.
 
 ## forrestchang/andrej-karpathy-skills
 
 https://github.com/forrestchang/andrej-karpathy-skills
 
-`worker_home/AGENTS.md` 의 "일하는 원칙" 네 항목은 이 저장소의 `CLAUDE.md` 를 우리말로 줄여 옮겼다. 원 저장소는 README 에 MIT License 라고 밝힌다.
+`worker_home/AGENTS.md` 의 "일하는 원칙" 네 항목은 이 저장소의 `CLAUDE.md` 를 우리말로 줄여 옮겼습니다. 원 저장소는 README 에 MIT License 라고 밝힙니다.
