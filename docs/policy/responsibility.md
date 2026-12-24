@@ -23,6 +23,7 @@
 | `apply_interrupted` | `recover-apply` |
 
 다른 작업으로 대신했으면 `close --outcome superseded --successor <작업 ID>`를 쓴다.
+나머지 `close`에는 이유를 적은 `--note`가 필요하다. 없으면 종료 코드 2로 거부한다.
 
 ## 세션 훅
 

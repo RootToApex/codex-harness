@@ -59,6 +59,7 @@ Codex 명령은 `HARNESS_CODEX_CMD`, 상태 폴더의 `codex_cmd.json`, `~/.loca
 ## 설치기
 
 `python3 tools/install_v2.py`가 아래를 바꾼다. 훅 설정과 상태줄은 바꾸기 전에 `~/.claude/backups`에 백업한다.
+상태줄 스크립트가 없으면 새로 만든다. 되돌릴 때 쓸 설치 기록은 `~/.claude/backups/harness-v2-install.json`에 남긴다.
 `statusLine` 등록은 하지 않으므로 상태줄 스크립트를 직접 연결해야 보인다. 이미 있는 스크립트의 모양이 예상과 다르면 고치지 않고 멈춘다.
 
 | 대상 | 바꾸는 것 |
@@ -73,6 +74,8 @@ Codex 명령은 `HARNESS_CODEX_CMD`, 상태 폴더의 `codex_cmd.json`, `~/.loca
 | `--dry-run` | 바꿀 것만 표로 보인다 |
 | `--uninstall` | 되돌린다. 설치 뒤 상태줄을 직접 고쳤으면 멈춘다. 상태 폴더와 일꾼 홈은 남긴다 |
 | `--reconciler-only` | 정리기만. 원격에서 실행만 맡는 기기에 쓴다 |
+
+`tools/launchd/install.sh <Python 절대 경로> <상태 폴더 절대 경로>`는 설치기 없이 정리기만 launchd에 등록하고, `tools/launchd/uninstall.sh`는 그것을 내리고 plist를 지운다.
 
 일꾼 홈만 따로 만들 때는 `python3 setup_worker_home.py [HOME] [--dry-run] [--update]`를 쓴다. 일꾼 지침의 버전이 저장소와 다르면
 `start`가 종료 코드 2로 거부하므로 `--update`로 맞춘다. 직접 고친 `config.toml`은 덮어쓰지 않고 경고만 한다.
@@ -100,5 +103,5 @@ Codex 명령은 `HARNESS_CODEX_CMD`, 상태 폴더의 `codex_cmd.json`, `~/.loca
 ## 토큰 사용량
 
 `python3 tools/claude_usage_report.py [--root DIR] [--days N] [--json]`은 Claude Code 대화 기록의 토큰 수를 모아 보여 준다.
-기본은 `~/.claude/projects`의 최근 21일이다. 세션 폴더의 `subagents/` 아래 기록도 세고,
+기본은 `~/.claude/projects`의 최근 21일이다. 날짜는 한국 시간 자정에 바뀐다. 세션 폴더의 `subagents/` 아래 기록도 세고,
 여러 파일에 겹친 메시지는 한 번만 센다. 파일을 바꾸지 않는다.

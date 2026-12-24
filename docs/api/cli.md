@@ -41,6 +41,7 @@
 - 응답이 끊겨 다시 보낼 때는 같은 ID와 인자를, 거부된 뒤 다시 시도할 때는 새 ID를 쓴다.
 - 실행이 안 끝났거나 이어갈 수 있는 작업이 있는데 같은 세션이 같은 지시서를 또 `start`하면 새로 만들지 않고 기존 작업을 `deduplicated: true`로 돌려준다.
 - Claude Code 세션의 환경 변수(`CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID`)로 책임 세션을 확인한다. `wait`도 이 값이 필요하다.
+- `close`의 `--note`는 `superseded`가 아니면 필수다. `superseded`에는 대신 `--successor`를 준다.
 - `close`·`cancel`·`apply`의 `--keep-current`·`--ack-files`는 옛 형식에서 이행한 작업에만 쓴다.
 - `handoff`는 폐지됐다. 부르면 거부한다.
 

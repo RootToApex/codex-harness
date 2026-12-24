@@ -56,6 +56,7 @@ flowchart LR
 | `python3 -m unittest discover -s tests -v` | 가짜 Codex CLI와 임시 폴더. 실제 `launchctl`은 막는다 |
 | `python3 tests/isolation/run_isolation.py` | 실제 Codex 샌드박스로 읽기·쓰기·네트워크 차단을 하나씩 찔러 본다 |
 | `python3 tests/isolation/test_coalition.py -v` | 실제 launchd와 프로세스 묶음 |
+| `python3 tests/isolation/check_apply_volume.py --state-volume DIR` | 상태 폴더와 대상이 다른 볼륨일 때의 적용과 되돌리기. `DIR`은 저장소 안에 붙인 임시 볼륨이다 |
 
-아래 둘은 실제 기기 상태를 쓰므로 기본 시험에 넣지 않는다. Codex CLI를 올린 뒤에는 격리 시험을 다시 돌린다. 통과하면
+아래 셋은 실제 기기 상태를 쓰므로 기본 시험에 넣지 않는다. Codex CLI를 올린 뒤에는 격리 시험을 다시 돌린다. 통과하면
 그 버전이 상태 폴더의 `codex-isolation-version.txt`에 남는다.

@@ -1,7 +1,7 @@
 # 격리와 비밀 차단
 
 일꾼(Codex CLI)이 무엇을 읽고 쓸 수 있는지, 비밀 파일을 어떻게 빼는지, 무엇을 막지 못하는지를 정한다.
-권한 표를 만드는 코드는 `harness.py`의 `permission_config`, 비밀 이름의 정본은 같은 파일의
+권한 표를 만드는 코드는 `harness.py`의 `permission_args`, 비밀 이름의 정본은 같은 파일의
 `SECRET_HOME`·`SECRET_NAMES`·`SECRET_DIRS`다.
 
 ## 두 모드
