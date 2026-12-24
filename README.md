@@ -163,7 +163,7 @@ stateDiagram-v2
 python3 -m unittest discover -s tests -v
 ```
 
-가짜 Codex CLI와 임시 폴더를 쓰므로 모델을 부르지 않습니다. 실제 샌드박스와 launchd를 쓰는 시험은 따로 돌리며
+가짜 Codex CLI와 임시 폴더를 쓰므로 모델을 부르지 않습니다. 저장소의 git 이력을 쓰므로 ZIP이 아니라 `git clone`으로 받은 폴더에서 돌립니다. 실제 샌드박스와 launchd를 쓰는 시험은 따로 돌리며
 [시험 구조](docs/sa/overview.md#시험-구조)에 적었습니다. Codex CLI를 올린 뒤에는 격리 시험을 다시 돌려야 합니다.
 
 ## 문서 안내

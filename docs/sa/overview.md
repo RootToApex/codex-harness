@@ -60,3 +60,5 @@ flowchart LR
 
 아래 셋은 실제 기기 상태를 쓰므로 기본 시험에 넣지 않습니다. Codex CLI를 올린 뒤에는 격리 시험을 다시 돌립니다. 통과하면
 그 버전이 상태 폴더의 `codex-isolation-version.txt`에 남습니다.
+격리 시험(`run_isolation.py`)은 샌드박스 안에서 `~/.ssh`·`~/.aws`·`~/.kube`·`~/Documents`·`~/Downloads`의 목록과
+`~/.codex/auth.json`의 첫 바이트를 읽어 보고, `example.com`에 접속해 봅니다. 읽은 내용은 출력하지 않고 허용·거부만 적습니다.
