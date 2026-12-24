@@ -196,7 +196,7 @@ class SearchRelay:
     def respond(self, identity, code, output):
         if len(output) > OUTPUT_LIMIT:
             output = output[:OUTPUT_LIMIT - len(TRUNCATION_NOTICE)] + TRUNCATION_NOTICE
-        response = json.dumps(dict(id=identity, code=code, output=output), ensure_ascii=False).encode() + b'\n'
+        response = json.dumps(dict(id=identity, code=code, output=output), ensure_ascii=False).encode('utf-8', 'backslashreplace') + b'\n'
         if self.write_response(response):
             return code
         if self.stop.is_set():
@@ -208,7 +208,8 @@ class SearchRelay:
                     break
             except BlockingIOError:
                 break
-        error = json.dumps(dict(id=identity, code=1, output='brain 검색 중계 응답 쓰기 시간 초과\n'), ensure_ascii=False).encode()
+        error = json.dumps(dict(id=identity, code=1, output='brain 검색 중계 응답 쓰기 시간 초과\n'),
+                           ensure_ascii=False).encode('utf-8', 'backslashreplace')
         if not self.write_response(b'\n' + error + b'\n'):
             self.log.write(json.dumps(dict(error='response_write_timeout')) + '\n')
         return 1

@@ -3,9 +3,11 @@ import json
 import errno
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -269,6 +271,24 @@ class BrainRelayTests(unittest.TestCase):
                 self.assertEqual(response['id'], 'request-id')
                 self.assertEqual(response['code'], 1)
                 self.assertIn('시간 초과', response['output'])
+
+    def test_lone_surrogate_request_id_is_echoed_and_relay_keeps_serving(self):
+        import brain_search as b
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/private/tmp')) as directory:
+            relay = b.SearchRelay(Path(directory), lambda argv: '검색 결과\n')
+            with relay:
+                os.write(relay.fds[0], b'{"id":"\\ud800","argv":["search","q"]}\n')
+                deadline = time.monotonic() + 5
+                frame = b''
+                while b'\n' not in frame and time.monotonic() < deadline:
+                    if select.select([relay.fds[1]], [], [], 0.1)[0]:
+                        frame += os.read(relay.fds[1], b.LIMIT)
+                self.assertTrue(relay.thread.is_alive())
+                self.assertEqual(json.loads(frame)['id'], '\ud800')
+                recovered = subprocess.run([str(Path(directory) / 'brain-bin/brain'), 'search', 'next'],
+                                           text=True, capture_output=True, timeout=15)
+                self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                self.assertIn('검색 결과', recovered.stdout)
 
     def test_client_receives_timeout_after_partial_response_and_recovers(self):
         import brain_search as b
