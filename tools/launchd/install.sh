@@ -1,5 +1,5 @@
 #!/bin/sh
-# Explicit installation only. Never run this during implementation/tests.
+# Registers the reconciler with launchd.
 set -eu
 if [ "$#" -ne 2 ]; then
   echo "usage: $0 /absolute/python /absolute/state-directory" >&2
