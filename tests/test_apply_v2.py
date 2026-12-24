@@ -1,5 +1,6 @@
 """Real APFS rename operations; all fixtures live inside the repository."""
 import base64
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -341,13 +342,57 @@ class ApplyV2Tests(unittest.TestCase):
         self.assertEqual((self.target/'a').read_text(),'editor2')
         self.assertEqual(Path(self.journal()['files'][0]['held']).read_text(),'editor1')
 
+    def test_parent_swapped_for_outside_link_after_check_never_writes_outside(self):
+        original=h.secure_parent
+        for kind in ('create','modify','delete'):
+            for direction in ('forward','rollback'):
+                with self.subTest(kind=kind,direction=direction):
+                    self.target=self.base/('target-%s-%s'%(kind,direction));self.target.mkdir()
+                    outside=self.base/('outside-%s-%s'%(kind,direction));outside.mkdir()
+                    self.job_id=uuid.uuid4().hex
+                    before=None if kind=='create' else entry('before')
+                    after=None if kind=='delete' else entry('after')
+                    self.make_job([dict(path='sub/f',before=before,after=after)])
+                    if direction=='rollback':
+                        self.assertEqual(self.apply()[1],0);self.interrupted()
+                    if kind!='create' or direction=='rollback':
+                        (outside/'f').write_text('outside')
+                    seen=set(outside.iterdir())
+                    armed=[]
+                    def arm(event,j=None,f=None,s=None):
+                        armed.append(event=='before_rename')
+                    @contextlib.contextmanager
+                    def swap_after_open(root,rel,create=False):
+                        with original(root,rel,create) as value:
+                            if any(armed) and Path(root)==self.target/'sub':
+                                armed.clear()
+                                (self.target/'sub').rename(self.base/('moved-%s-%s'%(kind,direction)))
+                                (self.target/'sub').symlink_to(outside,target_is_directory=True)
+                            yield value
+                    with mock.patch.object(h.apply_v2,'checkpoint',side_effect=arm),\
+                            mock.patch.object(h,'secure_parent',swap_after_open):
+                        value,code=self.apply() if direction=='forward' else self.recover('rollback')
+                    self.assertEqual(code,4,value)
+                    self.assertEqual(set(outside.iterdir()),seen)
+                    if (outside/'f').exists():
+                        self.assertEqual((outside/'f').read_text(),'outside')
+
+    def test_missing_parent_replaced_by_outside_link_is_not_followed_when_created(self):
+        outside=self.base/'outside';outside.mkdir()
+        j=dict(created_parents=[],journal_path=str(self.base/'journal.json'))
+        def swap(journal):
+            (self.target/'d1').symlink_to(outside,target_is_directory=True)
+        with mock.patch.object(h.apply_v2,'save',side_effect=swap),self.assertRaises(OSError):
+            h.apply_v2.parents(j,self.target/'d1'/'d2'/'f')
+        self.assertEqual(list(outside.iterdir()),[])
+
     def test_rename_failure_keeps_displaced_file_and_marks_checked(self):
-        original=h.apply_v2.renamex_np
-        def fail(a,b,op):
+        original=h.apply_v2.renameatx_np
+        def fail(fromfd,a,tofd,b,op):
             if op=='EXCL':
                 raise OSError('injected failure')
-            return original(a,b,op)
-        with mock.patch.object(h.apply_v2,'renamex_np',side_effect=fail):
+            return original(fromfd,a,tofd,b,op)
+        with mock.patch.object(h.apply_v2,'renameatx_np',side_effect=fail):
             value,code=self.apply()
         self.assertEqual((code,value['state']),(4,'apply_interrupted'))
         f=self.journal()['files'][0]

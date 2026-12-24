@@ -1,9 +1,11 @@
 """Durable inode-preserving local apply on macOS.
 
-Only renamex_np SWAP/EXCL mutate original paths. Journals and held inodes are
+Only renameatx_np SWAP/EXCL mutate original paths, through parent directory
+descriptors that stay open across the call. Journals and held inodes are
 permanent evidence, never registered as disposable workspace resources.
 """
 import base64
+import contextlib
 import ctypes
 import json
 import os
@@ -26,6 +28,15 @@ def renamex_np(a, b, op):
     rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
     rename.restype = ctypes.c_int
     if rename(os.fsencode(a), os.fsencode(b), RENAME_SWAP if op == 'SWAP' else RENAME_EXCL):
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number), str(a), None, str(b))
+
+
+def renameatx_np(fromfd, a, tofd, b, op):
+    rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(fromfd, os.fsencode(a), tofd, os.fsencode(b), RENAME_SWAP if op == 'SWAP' else RENAME_EXCL):
         number = ctypes.get_errno()
         raise OSError(number, os.strerror(number), str(a), None, str(b))
 
@@ -203,12 +214,12 @@ def step(j, f, role, op, a, b, known):
     elif known is not None and inode(s['a']) == known:
         checkpoint('before_rename', j, f, s)
         try:
-            # Recheck parent components without following symlinks. The syscall
-            # itself only exchanges directory entries, never opens their content.
-            for p in (s['a'], s['b']):
-                with h.secure_parent(Path(p).parent, Path(p).name):
-                    pass
-            renamex_np(s['a'], s['b'], s['op'])
+            # Both parents are opened without following links and stay open, so a
+            # parent swapped for a link after the open cannot redirect the exchange.
+            with contextlib.ExitStack() as stack:
+                (from_fd, from_name), (to_fd, to_name) = (
+                    stack.enter_context(h.secure_parent(Path(p).parent, Path(p).name)) for p in (s['a'], s['b']))
+                renameatx_np(from_fd, from_name, to_fd, to_name, s['op'])
         except OSError as exc:
             conflict(j, f, error=exc)
             return False
@@ -239,8 +250,9 @@ def parents(j, path):
     if missing:
         j['created_parents'] = sorted(set(j['created_parents'] + missing))
         save(j)
-        for p in reversed(missing):
-            Path(p).mkdir(exist_ok=True)
+        for p in map(Path, reversed(missing)):
+            with h.secure_parent(p.parent, p.name) as (fd, name), contextlib.suppress(FileExistsError):
+                os.mkdir(name, dir_fd=fd)
 
 
 def write_source(path, value):
