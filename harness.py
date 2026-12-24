@@ -75,7 +75,7 @@ DISABLED_FEATURES = ('apps', 'plugins', 'browser_use', 'browser_use_external',
                      'hooks', 'shell_snapshot',
                      'skill_mcp_dependency_install', 'remote_plugin', 'recommended_plugins')
 # Centralized candidates: help confirms -c syntax, not these keys' isolation efficacy.
-# No --ignore-rules / --sandbox mixed with permissions. See README's real-CLI checklist.
+# No --ignore-rules / --sandbox mixed with permissions. See docs/sa/overview.md for the real-CLI tests.
 TRIAL_SETTINGS = {
     'default_permissions': 'harness',
     'permissions.harness.extends': None,

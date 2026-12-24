@@ -37,3 +37,9 @@ https://github.com/openai/codex
 
 `docs/cli-0.162.1-tool-controls.txt` 는 Codex CLI 0.162.1 의 도움말과 기능 목록 출력이다. 시험이 기능 이름을 대조하는 데 쓴다.
 Copyright 2025 OpenAI. Apache License 2.0, 전문은 https://github.com/openai/codex/blob/main/LICENSE 에 있다.
+
+## forrestchang/andrej-karpathy-skills
+
+https://github.com/forrestchang/andrej-karpathy-skills
+
+`worker_home/AGENTS.md` 의 "일하는 원칙" 네 항목은 이 저장소의 `CLAUDE.md` 를 우리말로 줄여 옮겼다. 원 저장소는 README 에 MIT License 라고 밝힌다.

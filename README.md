@@ -16,7 +16,9 @@ Python 표준 라이브러리만 쓰며 상주 서버가 없습니다.
 
 ## 설치와 첫 확인
 
-필요한 것: macOS, Python 3.9 이상, git, 로그인된 Codex CLI, Claude Code.
+필요한 것: macOS, Python 3.9 이상, git, ChatGPT 계정으로 로그인한 Codex CLI, Claude Code.
+Codex는 `~/.local/bin/codex`에서 찾습니다. 다른 곳에 있으면 상태 폴더의 `codex_cmd.json`에 `["/opt/homebrew/bin/codex"]`처럼
+적습니다([설정](docs/api/settings.md#환경-변수)).
 
 ```sh
 python3 harness.py --help               # 명령 목록
@@ -120,6 +122,7 @@ sequenceDiagram
 ```
 
 - 검토 뒤 변경 묶음이 달라졌으면 적용을 거부합니다. 원본 파일이 달라졌으면 그 파일은 건드리지 않고 멈추며, 나머지 파일은 이미 바뀌었을 수 있습니다.
+- 새 줄에 개인 경로나 기기 이름, 문서에 AI 도구 이름이 있어도 거부합니다. 풀 때는 이유를 적습니다([내용 검사](docs/policy/apply.md#내용-검사)).
 - 조사처럼 변경이 없는 작업은 `apply` 대신 `close --outcome accepted`로 끝냅니다.
 
 ### 작업 상태

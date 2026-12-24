@@ -53,11 +53,13 @@ Codex 명령은 `HARNESS_CODEX_CMD`, 상태 폴더의 `codex_cmd.json`, `~/.loca
 }
 ```
 
+`exempt`에는 `{"/대상/폴더": [{"category": "ai_tool", "reason": "이유"}]}`처럼 폴더마다 풀 분류와 이유를 적는다.
 형식이 틀리면 적용을 거부한다. 규칙은 [내용 검사](../policy/apply.md#내용-검사)에 있다.
 
 ## 설치기
 
 `python3 tools/install_v2.py`가 아래를 바꾼다. 훅 설정과 상태줄은 바꾸기 전에 `~/.claude/backups`에 백업한다.
+`statusLine` 등록은 하지 않으므로 상태줄 스크립트를 직접 연결해야 보인다. 이미 있는 스크립트의 모양이 예상과 다르면 고치지 않고 멈춘다.
 
 | 대상 | 바꾸는 것 |
 | --- | --- |
@@ -75,13 +77,13 @@ Codex 명령은 `HARNESS_CODEX_CMD`, 상태 폴더의 `codex_cmd.json`, `~/.loca
 일꾼 홈만 따로 만들 때는 `python3 setup_worker_home.py [HOME] [--dry-run] [--update]`를 쓴다. 일꾼 지침의 버전이 저장소와 다르면
 `start`가 종료 코드 2로 거부하므로 `--update`로 맞춘다. 직접 고친 `config.toml`은 덮어쓰지 않고 경고만 한다.
 
-`tools/hooks/brain_guard.py`는 설치기가 등록하지 않는다. 세션이 기록 DB나 대화 기록 폴더를 셸로 직접 뒤지는 것을 막는 훅이며,
+`tools/hooks/brain_guard.py`는 설치기가 등록하지 않는다. 세션이 brain 기록 DB를 `sqlite3`로 열거나 인계 폴더(`~/Documents/handoff`)와 Claude 메모리 폴더(`~/.claude/projects/*/memory`)를 `grep`·`rg`로 뒤지는 것을 막는 훅이며,
 쓰려면 `settings.json`의 PreToolUse(Bash)에 직접 넣는다. 실수를 막는 용도이지 보안 경계가 아니다.
 
 ## 상태줄
 
-`tools/status_line.py`는 표준 입력의 `session_id`로 그 세션의 작업을 한 줄로 요약한다. DB를 읽기만 하고, 읽지 못해도 1초 안에
-종료 코드 0으로 끝난다. `--json`을 주면 같은 값을 JSON으로 낸다.
+`tools/status_line.py`는 표준 입력의 `session_id`로 그 세션의 작업을 한 줄로 요약한다. DB를 읽기만 하고, 읽지 못해도
+종료 코드 0으로 끝난다. 1초가 넘으면 출력 없이 멈춘다. `--json`을 주면 같은 값을 JSON으로 낸다.
 
 | 표시 | 뜻 |
 | --- | --- |
@@ -90,6 +92,7 @@ Codex 명령은 `HARNESS_CODEX_CMD`, 상태 폴더의 `codex_cmd.json`, `~/.loca
 | `📋` | 처분할 것(`review_ready`·`failed`·`apply_interrupted`) |
 | `주인 없음` | 책임 세션이 없는 작업 |
 | `원격미확정`·`정리실패` | 확인이 필요한 원격 요청과 정리 항목 |
+| `고아`·`처분 기록 불가` | 책임 세션이 사라진 작업, 처분할 일을 저장하지 못한 경우 |
 | `스레드 누적` | 그 Codex 스레드가 지금까지 쓴 토큰. `새`는 캐시를 뺀 입력 |
 | `종료훅 오류` | 답변 종료 훅이 실패한 적이 있다. 3일 뒤 사라진다 |
 | `실행 자리 막힘`·`격리 점검 필요` | 임시 폴더 자리 문제, 격리 시험을 다시 할 때 |
