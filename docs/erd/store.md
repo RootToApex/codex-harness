@@ -6,7 +6,6 @@
 ## 핵심 표
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 erDiagram
     jobs ||--|{ runs : "실행"
     jobs ||--o{ requests : "명령 접수"

@@ -6,7 +6,6 @@
 ## 관문
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 flowchart LR
     B["변경 묶음과 change_hash"] --> C["하네스 검사<br/>(작업 폴더 사본에서)"]
     C --> R["검토 기록<br/>result --reviewed"]

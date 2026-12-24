@@ -3,7 +3,6 @@
 ## 구성도
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 flowchart LR
     H["Claude Code 세션<br/>(허브: 작업을 맡긴 쪽)"] -->|명령| CLI["harness.py"]
     HK["세션 훅·상태줄"] -->|처분할 일| H

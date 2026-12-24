@@ -6,7 +6,6 @@
 ## 감독 안에서
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 sequenceDiagram
     autonumber
     participant S as 감독
@@ -72,7 +71,6 @@ launchd가 60초마다 `reconcile`을 돌린다. 한 번에 끝나는 프로세�
 일꾼은 홈 폴더를 읽지 못하므로 로컬 검색 도구(brain)를 직접 부를 수 없다. 감독이 대신 검색해 결과만 넘긴다.
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 sequenceDiagram
     autonumber
     participant C as 일꾼
