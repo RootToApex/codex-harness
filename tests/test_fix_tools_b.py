@@ -167,9 +167,8 @@ class SecretPathTests(unittest.TestCase):
 class DocumentationTests(unittest.TestCase):
     def test_docs_describe_relay_limits_and_usage_labels(self):
         for name, phrases in (
-            ('docs/brain-search.md', ('잠금 대기부터', '출력 잘림', '12,000자')),
-            ('docs/status-line.md', ('종료훅 오류', '3일', '스레드 누적', '1초')),
-            ('README.md', ('파일 간 중복', 'subagents/workflows/', 'UTF-8', '스레드 누적')),
+            ('docs/sa/run-flow.md', ('30초', '45초', '12,000자')),
+            ('docs/api/settings.md', ('종료훅 오류', '3일', '스레드 누적', '1초', '여러 파일에 겹친', 'subagents/')),
         ):
             content = (ROOT / name).read_text(encoding='utf-8')
             for phrase in phrases:

@@ -136,8 +136,7 @@ class FixLifecycleTests(unittest.TestCase):
         self.assertIn('hookSpecificOutput', self.hook('UserPromptSubmit'))
         self.assertEqual(self.hook('UserPromptSubmit'), {})
         self.assertIn('hookSpecificOutput', self.hook('SessionStart'))
-        for path in ('README.md', 'docs/specs/2026-10-21-lifecycle-v2.md'):
-            self.assertIn('의무 목록이 바뀌었을 때', (ROOT / path).read_text())
+        self.assertIn('처분할 일이 바뀌었거나 경고가 있을 때만', (ROOT / 'docs/policy/responsibility.md').read_text())
 
     def test_stop_records_code_defect_but_preserves_pass(self):
         with mock.patch.object(lc, 'stop', side_effect=AttributeError('fixture bug')):

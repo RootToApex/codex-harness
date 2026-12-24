@@ -172,10 +172,8 @@ class MainFixTests(unittest.TestCase):
             self.assertIn(expected, output.getvalue())
             store.assert_not_called()
 
-    def test_readme_documents_exit_codes_and_recovery_examples(self):
-        readme = (h.ROOT / 'README.md').read_text()
-        commands = readme.split('```text', 1)[1].split('```', 1)[0]
-        for command in ('take JOB_ID', 'recover-apply JOB_ID'):
-            self.assertIn('python3 harness.py ' + command, commands)
-        self.assertIn('범위·비밀 경로 거부', readme)
-        self.assertIn('저장소 오류는 코드 5', readme)
+    def test_docs_describe_exit_codes_and_recovery_commands(self):
+        document = (h.ROOT / 'docs/api/cli.md').read_text()
+        for phrase in ('`take JOB`', '`recover-apply JOB (--resume', '| 4 | `revision`·`epoch`·지문이 다름, 범위·비밀',
+                       '| 5 | 저장소 오류'):
+            self.assertIn(phrase, document)

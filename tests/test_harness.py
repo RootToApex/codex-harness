@@ -62,11 +62,11 @@ class ProcIdentityTests(unittest.TestCase):
 
 class ReadmeCliTests(unittest.TestCase):
     def test_readme_top_block_commands_parse(self):
-        block = (ROOT / 'README.md').read_text().split('```text', 1)[1].split('```', 1)[0]
-        replacements = dict(JOB_ID='a' * 32, SHA256='b' * 64, REV='2', EPOCH='3')
-        for command in ('START', 'RESUME', 'REVIEW', 'APPLY', 'CANCEL', 'CLOSE', 'HANDOFF', 'TAKE', 'RECOVER'):
+        block = (ROOT / 'README.md').read_text().split('## 작업 맡기기', 1)[1].split('```sh', 1)[1].split('```', 1)[0]
+        replacements = dict(JOB_ID='a' * 32, SHA='b' * 64, REV='2', EPOCH='3')
+        for command in ('START', 'REVIEW', 'APPLY'):
             replacements[command + '_ID'] = command.lower() + '-request'
-        commands = [shlex.split(line)[2:] for line in block.splitlines()
+        commands = [shlex.split(line, comments=True)[2:] for line in block.splitlines()
                     if line.startswith('python3 harness.py ')]
         self.assertTrue(commands)
         for tokens in commands:

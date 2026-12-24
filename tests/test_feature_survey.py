@@ -568,6 +568,4 @@ class SurveyTests(SurveyFixture):
 
     def test_readme_shows_revision_from_review_response(self):
         readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text()
-        self.assertIn('REVIEW_REPLY', readme)
-        self.assertIn('`REVIEW_REPLY`의 `revision`', readme)
-        self.assertIn('`stale_revision_or_epoch`', readme)
+        self.assertIn('검토를 기록하면 `revision`이 오르므로 `apply`에는 새 값을 씁니다', readme)
