@@ -58,7 +58,7 @@
 | 명령 | 하는 일 |
 | --- | --- |
 | `reconcile [--once]` | 정리기를 한 번 돌립니다. 보통 launchd가 부릅니다 |
-| `migrate [--dry-run] [--restore FILE] [--wait-seconds 초]` | 옛 저장소 형식을 백업한 뒤 바꿉니다. `--dry-run`은 계획만 보입니다 |
+| `migrate [--dry-run] [--restore FILE] [--wait-seconds 초]` | 옛 저장소 형식을 백업한 뒤 바꿉니다. `--dry-run`은 계획만 보입니다. 옛 적용이 대상 폴더에 남긴 임시 파일은 상태 폴더로 옮깁니다. `--restore FILE`은 지금 작업 DB 전체를 그 백업으로 바꾸며, 바꾸기 전의 DB는 `backups/`에 따로 남깁니다 |
 | `remote HOST [--local-dir DIR] <명령>` | 다른 기기의 하네스에 명령을 보냅니다 |
 
 원격에서 되는 명령은 `start`·`wait`·`status`·`result`·`resume`·`apply`·`recover-apply`·`close`·`cancel`·`take`와, 접수가

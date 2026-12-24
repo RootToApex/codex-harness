@@ -1,6 +1,6 @@
 # 외부 저작물 고지
 
-`worker_home/AGENTS.md` 의 일부 규칙과 `docs/` 의 명령 출력 하나는 아래 저작물에서 옮겼습니다. 원문의 허가 고지를 함께 싣습니다.
+`worker_home/AGENTS.md` 의 일부 규칙과 `docs/` 의 명령 출력 하나는 아래 저작물에서 옮겼습니다. 원문에 허가 고지가 있으면 함께 싣고, 없으면 원 저장소가 밝힌 라이선스를 적습니다.
 
 ## DietrichGebert/ponytail
 
@@ -36,7 +36,7 @@ SOFTWARE.
 https://github.com/openai/codex
 
 `docs/cli-0.162.1-tool-controls.txt` 는 Codex CLI 0.162.1 의 도움말과 기능 목록 출력입니다. 시험이 기능 이름을 대조하는 데 씁니다.
-Copyright 2025 OpenAI. Apache License 2.0, 전문은 https://github.com/openai/codex/blob/main/LICENSE 에 있습니다.
+Copyright 2025 OpenAI. Apache License 2.0, 전문은 [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)에 있습니다.
 
 ## forrestchang/andrej-karpathy-skills
 
