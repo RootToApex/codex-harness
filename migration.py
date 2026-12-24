@@ -279,13 +279,23 @@ def collect_temps(store, job, bundle):
         for path in target.parent.glob(target.name+'.*.tmp'):
             token=path.name[len(target.name)+1:-4]
             if len(token)==32 and all(c in '0123456789abcdef' for c in token):candidates.add(path)
+    folder=store.root/'raw'/job['job_id']/'legacy-temps'
+    manifest=folder/'manifest.json'
     found=[]
+    if manifest.exists():
+        # A run interrupted after moving some files rolled back its transaction but not these files.
+        try:
+            # Keep every record except one whose file is still at its source and will be collected again.
+            found=[r for r in json.loads(manifest.read_text())
+                   if Path(r['preserved']).exists() or not Path(r['source']).exists()]
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            raise h.HarnessError('이행 임시 파일 목록 손상: '+str(manifest),4,job['job_id']) from exc
     for path in sorted(candidates):
         if not path.is_file() or path.is_symlink():continue
-        destination=store.root/'raw'/job['job_id']/'legacy-temps'/(uuid.uuid4().hex+'-'+path.name)
+        destination=folder/(uuid.uuid4().hex+'-'+path.name)
         destination.parent.mkdir(parents=True,exist_ok=True)
         record=dict(source=str(path),preserved=str(destination),sha256=h.digest(path.read_bytes()))
-        found.append(record);h.save_json(destination.parent/'manifest.json',found)
+        found.append(record);h.save_json(manifest,found)
         shutil.move(str(path),str(destination))
     return found
 
@@ -324,6 +334,10 @@ def convert(store, rows, remote_execution=False):
         store.db.execute('INSERT INTO migration_v2 VALUES(2,?)',(time.time(),))
 
 
+def drop_snapshots(directory):
+    for path in directory.glob('*.json'):path.unlink(missing_ok=True)
+
+
 def migrate(root, dry_run=False, restore=None, wait_seconds=60, remote_execution=False):
     root=Path(root)
     if not math.isfinite(wait_seconds) or wait_seconds<0:raise h.HarnessError('--wait-seconds는 0 이상 초',2)
@@ -357,7 +371,13 @@ def migrate(root, dry_run=False, restore=None, wait_seconds=60, remote_execution
                                     if source.execute('PRAGMA integrity_check').fetchone()[0]!='ok' or not {'jobs','runs'}<=tables(source):
                                         raise h.HarnessError('복원 백업 형식/무결성 오류',4)
                                     backup=backup_db(root)
-                                    with contextlib.closing(sqlite3.connect(root/'harness.sqlite3')) as target:source.backup(target)
+                                    # Snapshots are derived from the database and carry its generation, which a
+                                    # restore lowers. Publishers are blocked meanwhile; clearing both before and
+                                    # after leaves no stale list whichever side of the restore a crash falls on.
+                                    with h.lc.snapshot_lock(root) as snapshots:
+                                        drop_snapshots(snapshots)
+                                        with contextlib.closing(sqlite3.connect(root/'harness.sqlite3')) as target:source.backup(target)
+                                        drop_snapshots(snapshots)
                                 print('복원 완료: %s (복원 전 백업: %s)'%(restore,backup));return 0
                             backup=backup_db(root)
                             store=h.Store(migrating=True)

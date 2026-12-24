@@ -468,6 +468,70 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(atomic.exists())
         self.assertEqual({Path(t['preserved']).read_text() for t in job['legacy_temps']},{'incomplete','atomic remainder'})
 
+    def restored_snapshots(self, with_meta):
+        if with_meta:
+            with connection(self.root/'harness.sqlite3') as db:
+                db.execute('CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL)')
+                db.execute('INSERT INTO meta VALUES(1,1)')
+        self.job()
+        backup=m.backup_db(self.root)
+        self.migrate()
+        snapshot=h.lc.snapshot_path(self.root,'session')
+        self.assertTrue(h.lc.publish_snapshot(self.root,'session',dict(generation=99,obligations=[dict(job_id='old')])))
+        self.migrate(restore=backup)
+        self.assertFalse(snapshot.exists())
+        # The restored database may be unreadable to the hook (no generation table).
+        value,_=h.lc.load_obligations(self.root,'session')
+        self.assertEqual(value['obligations'],[])
+        current=dict(generation=2,obligations=[dict(job_id='current')])
+        self.assertTrue(h.lc.publish_snapshot(self.root,'session',current))
+        self.assertEqual(json.loads(snapshot.read_text()),current)
+
+    def test_restore_drops_obligation_snapshots_of_a_newer_generation(self):
+        self.restored_snapshots(False)
+
+    def test_restore_drops_obligation_snapshots_when_backup_has_a_generation_table(self):
+        self.restored_snapshots(True)
+
+    def interrupted_collection(self, failing_move):
+        self.job(entries=[dict(path='a',before=entry('before'),after=entry('after'))])
+        (self.target/'a').write_text('before')
+        names=['.harness-apply-'+'0'*32,'.harness-apply-'+'1'*32]
+        for name in names:(self.target/name).write_text(name)
+        real=m.shutil.move;calls=[]
+        def move(source,destination):
+            calls.append(source)
+            if len(calls)==failing_move:raise OSError('interrupted')
+            return real(source,destination)
+        with mock.patch.object(m.shutil,'move',side_effect=move),self.assertRaises(OSError):
+            self.migrate()
+        self.migrate()
+        job=self.rows()[0]
+        wanted={str(self.target/name):h.digest(name.encode()) for name in names}
+        self.assertEqual({t['source']:t['sha256'] for t in job['legacy_temps']},wanted)
+        self.assertEqual(len(job['legacy_temps']),2)
+        manifest=json.loads((self.root/'raw'/job['job_id']/'legacy-temps'/'manifest.json').read_text())
+        self.assertEqual(manifest,job['legacy_temps'])
+        for t in job['legacy_temps']:
+            self.assertEqual(h.digest(Path(t['preserved']).read_bytes()),t['sha256'])
+        for name in names:self.assertFalse((self.target/name).exists())
+
+    def test_interrupted_temp_collection_after_first_move_keeps_manifest_links(self):
+        self.interrupted_collection(2)
+
+    def test_interrupted_temp_collection_after_manifest_before_move_has_no_duplicates(self):
+        self.interrupted_collection(1)
+
+    def test_corrupt_temp_manifest_stops_migration_without_overwriting(self):
+        self.job(entries=[dict(path='a',before=entry('before'),after=entry('after'))])
+        (self.target/'a').write_text('before')
+        (self.target/('.harness-apply-'+'0'*32)).write_text('incomplete')
+        manifest=self.root/'raw'/('a'*32)/'legacy-temps'/'manifest.json'
+        manifest.parent.mkdir(parents=True);manifest.write_text('{broken')
+        with self.assertRaises(h.HarnessError):self.migrate()
+        self.assertEqual(manifest.read_text(),'{broken')
+        self.assertTrue((self.target/('.harness-apply-'+'0'*32)).exists())
+
     def test_legacy_cancel_all_after_requires_ack(self):
         job=self.job(entries=[dict(path='a',before=entry('before'),after=entry('after'))])
         (self.target/'a').write_text('after');self.migrate()
