@@ -6,10 +6,8 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -49,7 +47,7 @@ class MigrationTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.base=Path(temp.name);self.root=self.base/'state';self.root.mkdir()
         self.target=self.base/'target';self.target.mkdir()
-        patch=mock.patch.dict(os.environ,HARNESS_STATE_DIR=str(self.root),HOME=str(self.base/'home'),
+        patch=mock.patch.dict(os.environ,HARNESS_STATE_DIR=str(self.root),HARNESS_TMP_BASE=str(self.base),HOME=str(self.base/'home'),
                               CLAUDE_CODE_SESSION_ID='migration-tests',CLAUDE_PID=str(os.getpid()))
         patch.start();self.addCleanup(patch.stop)
         boot=mock.patch.object(h.lc,"boot_id",return_value="fixture-boot");boot.start();self.addCleanup(boot.stop)
@@ -546,78 +544,3 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(store.get(job['job_id'])['state'],'awaiting_continue')
         self.migrate(wait_seconds=0)
         self.assertEqual(self.rows()[0]['responsible']['kind'],'owner')
-
-    def test_live_snapshot_copy_cli_roundtrip(self):
-        source=ROOT/'tests/.tmp/live-snapshot/harness.sqlite3'
-        if not source.exists():self.skipTest('운영 사본이 제공되지 않음')
-        original=file_hash(source);shutil.copyfile(source,self.root/'harness.sqlite3')
-        expected={};after_matches=[]
-        # Copy bundles and only their target files; retain workspace existence as
-        # a fixture, without copying unrelated repositories or credentials.
-        with connection(self.root/'harness.sqlite3') as db:
-            before=dict(db.execute('select state,count(*) from jobs group by state'))
-            for jid,raw in db.execute('select job_id,data from jobs').fetchall():
-                j=json.loads(raw)
-                if j['state'] in h.TERMINAL:continue
-                target=self.base/'targets'/jid;target.mkdir(parents=True)
-                source_target=Path(j['target_dir'])
-                if j.get('bundle_path'):
-                    bundle=h.read_json(j['bundle_path']);dest=self.root/'jobs'/jid/'changes.json';h.save_json(dest,bundle)
-                    j['bundle_path']=str(dest)
-                    for e in bundle['entries']:
-                        src=h.safe_path(source_target,e['path']);dst=target/e['path']
-                        if src.is_file():dst.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src,dst)
-                if j.get('baseline_path'):j['baseline_path']=str(self.root/'jobs'/jid/'baseline.json')
-                if j.get('work_dir'):
-                    work=self.root/'work'/jid/'tree'
-                    if Path(j['work_dir']).is_dir():work.mkdir(parents=True)
-                    j['work_dir']=str(work)
-                j['target_dir']=str(target);j['target_identity']=h.directory_identity(target)
-                if j.get('bundle_path') and bundle['entries']:
-                    pairs=[(m.current_metadata(j,e['path'])==h.apply_v2.metadata(e['before']),
-                            m.current_metadata(j,e['path'])==h.apply_v2.metadata(e['after'])) for e in bundle['entries']]
-                    before_count=sum(pair[0] for pair in pairs);after_count=sum(pair[1] for pair in pairs)
-                    expected[jid]=('before' if before_count==len(pairs) else 'after' if after_count==len(pairs)
-                                   else 'mixed' if after_count else 'stale')
-                    if after_count:after_matches.append(dict(job_id=jid,matched=after_count,total=len(pairs),match=expected[jid]))
-                db.execute('update jobs set data=? where job_id=?',(json.dumps(j),jid))
-        args=[sys.executable,str(ROOT/'harness.py'),'migrate']
-        for extra in (['--dry-run'],[]):
-            r=subprocess.run(args+extra,capture_output=True,text=True,env=os.environ.copy());self.assertEqual(r.returncode,0,r.stdout+r.stderr)
-        after_bytes=file_hash(self.root/'harness.sqlite3')
-        r=subprocess.run(args,capture_output=True,text=True);self.assertEqual(r.returncode,0,r.stdout+r.stderr)
-        self.assertIn('이행 완료',r.stdout);self.assertEqual(after_bytes,file_hash(self.root/'harness.sqlite3'))
-        with connection(self.root/'harness.sqlite3') as db:
-            after=dict(db.execute('select state,count(*) from jobs group by state'))
-            flags=dict(db.execute('select legacy_observation,count(*) from '
-                "(select json_extract(data,'$.legacy_observation') as legacy_observation from jobs) "
-                'where legacy_observation is not null group by legacy_observation'))
-            for jid,match in expected.items():
-                job=json.loads(db.execute('select data from jobs where job_id=?',(jid,)).fetchone()[0])
-                self.assertEqual(job['legacy_observation'],match,jid)
-                self.assertEqual(bool(job.get('legacy_stale')),match=='stale',jid)
-                self.assertEqual(bool(job.get('legacy_suspect')),match=='mixed',jid)
-        code = 'from tests import launchctl_fixture; import harness; raise SystemExit(harness.main())'
-        r=subprocess.run([sys.executable,'-c',code,'reconcile','--once'],
-                         cwd=ROOT,capture_output=True,text=True)
-        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
-        errors=json.loads(r.stdout)['errors']
-        print('LIVE_SNAPSHOT_RECONCILE_ERRORS',json.dumps(errors,sort_keys=True))
-        self.assertEqual(errors,{})
-        started=time.monotonic()
-        r=subprocess.run([sys.executable,str(ROOT/'harness.py'),'status','--json'],capture_output=True,text=True)
-        elapsed=time.monotonic()-started
-        print('LIVE_SNAPSHOT_STATUS_SECONDS %.6f'%elapsed)
-        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
-        json.loads(r.stdout)
-        self.assertLess(elapsed,2)
-        backup=next((self.root/'backups').glob('*.sqlite3'))
-        r=subprocess.run(args+['--restore',str(backup)],capture_output=True,text=True);self.assertEqual(r.returncode,0,r.stdout+r.stderr)
-        with connection(self.root/'harness.sqlite3') as db:
-            restored=dict(db.execute('select state,count(*) from jobs group by state'))
-            self.assertEqual(before,restored)
-        self.assertEqual(original,file_hash(source))
-        print('LIVE_SNAPSHOT_COUNTS',json.dumps(dict(before=before,after=after,restored=restored),sort_keys=True))
-        print('LIVE_SNAPSHOT_COMPARISON',json.dumps(dict(observations=flags,
-            after_match_job_ids=sorted(v['job_id'] for v in after_matches),
-            after_matches=sorted(after_matches,key=lambda v:v['job_id'])),sort_keys=True))

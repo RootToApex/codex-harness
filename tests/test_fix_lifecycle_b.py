@@ -30,7 +30,7 @@ class FixLifecycleTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
-        env = mock.patch.dict(os.environ, HARNESS_STATE_DIR=str(self.base / 'state'),
+        env = mock.patch.dict(os.environ, HARNESS_STATE_DIR=str(self.base / 'state'), HARNESS_TMP_BASE=str(self.base),
                               CLAUDE_CODE_SESSION_ID='fixture-session')
         env.start()
         self.addCleanup(env.stop)
@@ -208,7 +208,7 @@ class FixLifecycleTests(unittest.TestCase):
         original = target / 'a'
         original.write_text('before')
         original.chmod(0o644)
-        env = mock.patch.dict(os.environ, HARNESS_STATE_DIR=str(base / 'state'))
+        env = mock.patch.dict(os.environ, HARNESS_STATE_DIR=str(base / 'state'), HARNESS_TMP_BASE=str(base))
         env.start()
         self.addCleanup(env.stop)
         self.store = h.Store()

@@ -24,6 +24,7 @@ class SurveyFixture(unittest.TestCase):
         self.addCleanup(stack.close)
         self.base = Path(stack.enter_context(self.temporary_directory()))
         stack.enter_context(mock.patch.dict(os.environ, HARNESS_STATE_DIR=str(self.base / 'state'),
+                                            HARNESS_TMP_BASE=str(self.base),
                                             HARNESS_WORKER_HOME=str(self.base / 'worker'),
                                             CLAUDE_CODE_SESSION_ID='survey', CLAUDE_PID=str(os.getpid())))
         stack.enter_context(mock.patch.object(h.lc, 'boot_id', return_value='fixture-boot'))
