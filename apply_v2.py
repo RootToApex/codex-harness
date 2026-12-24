@@ -455,15 +455,16 @@ def reconcile_job(store, job_id):
             failures = previous['failures'] + 1 if previous.get('attempt') == token['attempt_id'] else 1
             recovery = dict(attempt=token['attempt_id'], failures=failures,
                             error=str(exc)[:1000], journal_path=row[4])
-            if failures >= 3:
-                # Keep the journal and held files. Only release the failed attempt's fence.
-                h.complete_apply(store, job_id, token,
-                                 dict(state='apply_interrupted', reason='자동 복구 실패: ' + recovery['error'],
-                                      apply_recovery=recovery), 4,
-                                 extra=dict(interrupted=True, job_state='apply_interrupted'))
-                return
             store.patch(job_id, apply_recovery=recovery)
-        raise
+        if failures < 3:
+            raise
+        # Keep the journal and held files. Only release the failed attempt's fence, outside
+        # the transaction above: the reply previews the bundle and must not hold the write lock.
+        h.complete_apply(store, job_id, token,
+                         dict(state='apply_interrupted', reason='자동 복구 실패: ' + recovery['error'],
+                              apply_recovery=recovery), 4,
+                         extra=dict(interrupted=True, job_state='apply_interrupted'))
+        return
     fields['apply_recovery'] = None
     h.complete_apply(store, job_id, token, fields, code,
                      extra=dict(interrupted=True, job_state=fields['state']))

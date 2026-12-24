@@ -200,34 +200,38 @@ class FixedSlotTests(unittest.TestCase):
     def test_dispatch_retries_if_queue_changes_after_read(self):
         job = self.job('surveyed', 'queued')
         self.store.patch(job['job_id'], max_workers=1, enqueue_seq=2)
-        prepare = h.prepare_run_tmp_slots
-        def change_queue(parent):
-            prepare(parent)
-            earlier = self.job('earlier', 'queued')
-            self.store.patch(earlier['job_id'], max_workers=1, enqueue_seq=1)
+        my_turn, turns = h.my_turn, []
+        def change_queue(*args):
+            turns.append(my_turn(*args))
+            if len(turns) == 1:
+                earlier = self.job('earlier', 'queued')
+                self.store.patch(earlier['job_id'], max_workers=1, enqueue_seq=1)
+            return turns[-1]
         def waiting(_):
             self.assertEqual(self.store.get(job['job_id'])['state'], 'queued')
             self.assertNotIn('tmp_slot', self.store.run(job['latest_run_id']))
             self.store.patch(job['job_id'], state='cancelled')
-        with mock.patch.object(h, 'prepare_run_tmp_slots', side_effect=change_queue), \
+        with mock.patch.object(h, 'my_turn', side_effect=change_queue), \
              mock.patch.object(h.time, 'sleep', side_effect=waiting), \
              mock.patch.object(h.coalition, 'identity', return_value={
                  'host': 'fixture', 'boot': 'fixed-slots-test-boot', 'coalition': 42, 'label': 'fixture'}), \
              mock.patch.object(h, 'execute') as execute:
             h.supervise(self.store, job['job_id'])
+        self.assertEqual(turns, [True, False])
         execute.assert_not_called()
 
     def test_dispatch_claims_despite_unrelated_write_after_read(self):
         job = self.job('busy-ledger', 'queued')
         self.store.patch(job['job_id'], max_workers=1, enqueue_seq=1)
         other = self.job('unrelated', 'review_ready')
-        prepare = h.prepare_run_tmp_slots
-        def unrelated_write(parent):
-            prepare(parent)
+        my_turn = h.my_turn
+        def unrelated_write(*args):
+            turn = my_turn(*args)
             self.store.patch(other['job_id'], summary='progress')  # e.g. a running job's event
+            return turn
         def waiting(_):
             self.store.patch(job['job_id'], state='cancelled')
-        with mock.patch.object(h, 'prepare_run_tmp_slots', side_effect=unrelated_write), \
+        with mock.patch.object(h, 'my_turn', side_effect=unrelated_write), \
              mock.patch.object(h.time, 'sleep', side_effect=waiting), \
              mock.patch.object(h.coalition, 'identity', return_value={
                  'host': 'fixture', 'boot': 'fixed-slots-test-boot', 'coalition': 42, 'label': 'fixture'}), \

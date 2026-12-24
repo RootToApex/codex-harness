@@ -647,7 +647,9 @@ def run_session(store, job, run, report, repair_errors, cmd, *, input, cwd, env,
         proc = launcher(cmd, guard_timeout=remaining, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
                         cwd=str(cwd), env=env, start_new_session=True)
         try:
-            on_spawn(h.proc_identity(proc.pid))
+            identity = h.child_identity(proc)
+            if identity:
+                on_spawn(identity)
             session = Session(store, job, run, report, input, repair_errors, events)
             stop, eof = drive(session, proc, timeout, idle_timeout, cancelled, started=started)
             if eof:

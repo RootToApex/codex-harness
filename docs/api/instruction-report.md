@@ -66,6 +66,7 @@
 
 `hub`·`ci` 검사는 `apply`나 `close`의 `--verification`에 JSON 파일로 줍니다. 명령을 실행하지 않고 값만 대조합니다.
 `id`와 `command`는 지시서의 검사와 똑같아야 하고 `source`와 `environment`는 비울 수 없습니다.
+`exit_code`가 0이고 `passed`가 참이며 `error`가 없거나 비어 있어야 충족입니다.
 
 ```json
 {

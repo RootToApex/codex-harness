@@ -104,6 +104,13 @@ class StaleRun(Exception):
     pass
 
 
+class ContentPreviewPending(Exception):
+    """A write transaction needs a bundle preview; roll back and compute it outside."""
+    def __init__(self, job):
+        super().__init__(job['job_id'])
+        self.job = job
+
+
 class HarnessError(Exception):
     def __init__(self, reason, code=1, job_id=None, *, next_action=None, reason_code=None):
         super().__init__(reason)
@@ -161,6 +168,14 @@ def atomic_bytes(path, content, mode=0o600):
     finally:
         if tmp.exists():
             tmp.unlink()
+
+
+def read_input(path):
+    """Read once for admission; its action reports the failure as a recorded rejection."""
+    try:
+        return Path(path).read_bytes(), None
+    except OSError as exc:
+        return None, exc
 
 
 def save_json(path, value):
@@ -344,9 +359,10 @@ def in_scope(rel, scopes):
     return any(s == '.' or rel == s or rel.startswith(s.rstrip('/') + '/') for s in scopes)
 
 
-def instruction(path):
+def instruction(source):
+    """Validate an instruction file, or the bytes already read from one."""
     try:
-        obj = read_json(path)
+        obj = json.loads(source.decode('utf-8')) if isinstance(source, bytes) else read_json(source)
     except (OSError, ValueError) as e:
         raise HarnessError('지시서 읽기 실패: ' + str(e), 2) from None
     try:
@@ -728,6 +744,20 @@ def unavailable_tmp_slots(store):
     return errors
 
 
+def free_run_slots(store, parent):
+    borrowed = borrowed_tmp_slots(store)
+    free = 0
+    for slot in run_tmp_slots(parent):
+        if slot in borrowed:
+            continue
+        try:
+            _tmp_stat(slot)
+            free += not os.listdir(slot)
+        except (OSError, HarnessError):
+            continue
+    return free
+
+
 def claim_run_slot(store, job):
     """Reserve in the dispatch transaction, with a filesystem fence for other stores."""
     parent = run_tmp_parent(job.get('supervisor_environment'))
@@ -944,6 +974,8 @@ def process_ids():
 
 
 class Store:
+    content_preview = (None, None)  # Bundle key and its preview; see content_check.
+
     @classmethod
     def read_only(cls):
         store = cls.__new__(cls)
@@ -1160,13 +1192,13 @@ class Store:
             self.put_run(run)
         return run
 
-    def add_run(self, job, input_path, *, cli_version=None):
+    def add_run(self, job, source, *, cli_version=None):
         seq = self.db.execute('SELECT COALESCE(MAX(sequence),0)+1 FROM runs WHERE job_id=?',
                               (job['job_id'],)).fetchone()[0]
         run_id = uuid.uuid4().hex
         raw = self.root / 'jobs' / job['job_id'] / run_id
         try:
-            content = Path(input_path).read_bytes()
+            content = source if isinstance(source, bytes) else Path(source).read_bytes()
             content.decode('utf-8')
         except (OSError, UnicodeError) as exc:
             label = '지시서' if seq == 1 else '--input 답변 파일'
@@ -1631,6 +1663,23 @@ def _kill_group(proc):
     proc._harness_group_killed = True
 
 
+def child_identity(proc):
+    """None only for a child that already exited."""
+    failure = HarnessError('자원 식별 실패')
+    try:
+        identity = proc_identity(proc.pid)
+        if identity:
+            return identity
+    except HarnessError as exc:
+        failure = exc
+    # An exiting child briefly has neither an identity nor an exit code.
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=1)
+    if proc.poll() is None:
+        raise failure
+    return None
+
+
 def guarded_result(proc):
     path = getattr(proc, '_harness_guard_result', None)
     if path is not None:
@@ -1672,15 +1721,12 @@ def run_guarded(cmd, *, input, cwd, env, timeout, idle_timeout, raw, on_spawn, c
             finally:
                 stream.close()
     def feed():
-        try:
+        with contextlib.suppress(OSError), proc.stdin:  # Closing flushes again and can fail the same way.
             proc.stdin.write(input.encode())
-            proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            pass
-        finally:
-            proc.stdin.close()
     try:
-        on_spawn(proc_identity(proc.pid))
+        identity = child_identity(proc)
+        if identity:
+            on_spawn(identity)
         # Registration can block before this worker receives its prompt.
         last_out = [time.monotonic()]
         for stream, name, progress in ((proc.stdout, 'stdout.jsonl', True), (proc.stderr, 'stderr.txt', False)):
@@ -1918,7 +1964,7 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
                                         start_new_session=True)
                 latest = store.run(run['run_id'])
                 dirs = latest['temporary_dirs']
-                dirs[-1]['process'] = proc_identity(proc.pid)
+                dirs[-1]['process'] = child_identity(proc)
                 store.patch_run(run['run_id'], temporary_dirs=dirs)
                 try:
                     proc.wait(timeout=timeout)
@@ -1965,7 +2011,7 @@ def _run_harness_checks(store, job, run, permissions, *, preparation_error=None)
             if proc is not None:
                 def diagnostic_started(diagnostic_proc):
                     dirs = store.run(run['run_id'])['temporary_dirs']
-                    dirs[-1]['process'] = proc_identity(diagnostic_proc.pid)
+                    dirs[-1]['process'] = child_identity(diagnostic_proc)
                     store.patch_run(run['run_id'], temporary_dirs=dirs)
                 record['interpreter_diagnostic'] = interpreter_diagnostic(
                     check['command'], [*codex, 'sandbox', *configs, '--'],
@@ -2495,17 +2541,29 @@ def spawn_supervisor(store, job):
         raise HarnessError('launchctl bootstrap: ' + result.stderr, 1, job['job_id'])
 
 
-def my_turn(store, job):
-    """First queued job under the worker limit, from two indexed-column queries."""
-    limit = job['max_workers']
-    if limit is None:
-        return True
-    first = store.db.execute("SELECT job_id FROM jobs WHERE state='queued' "
-                             "ORDER BY COALESCE(enqueue_seq,0),created,job_id LIMIT 1").fetchone()
+def my_turn(store, job, free):
+    """Yield only when earlier waiters able to leave now would take every free slot."""
     occupied = store.db.execute('SELECT count(*) FROM jobs WHERE state IN (' +
                                 ','.join('?' for _ in OCCUPIES_SLOT) + ')',
                                 tuple(OCCUPIES_SLOT)).fetchone()[0]
-    return bool(first) and first[0] == job['job_id'] and occupied < limit
+    ahead, stuck = 0, False
+    for job_id, supervisor, limit in store.db.execute(
+            "SELECT job_id,json_extract(data,'$.supervisor'),json_extract(data,'$.max_workers') FROM jobs "
+            "WHERE state='queued' ORDER BY COALESCE(enqueue_seq,0),created,job_id").fetchall():
+        if job_id == job['job_id']:
+            break
+        try:
+            leaves = same_process(json.loads(supervisor)) if supervisor else False
+        except HarnessError:
+            leaves = False  # One overtaking is recoverable; an unidentifiable waiter must not block all.
+        # A limited job leaves only from the head of the queue and below its own limit.
+        if leaves and (limit is None or not stuck and occupied + ahead < limit):
+            ahead += 1
+        else:
+            stuck = True
+    if job['max_workers'] is not None and (ahead or stuck or occupied >= job['max_workers']):
+        return False
+    return ahead < free
 
 
 def supervise(store, job_id, run_id=None):
@@ -2537,33 +2595,22 @@ def supervise(store, job_id, run_id=None):
                 job = store.get(job_id)
                 if job['latest_run_id'] != run_id or job['state'] != 'queued' or job.get('supervisor') != me:
                     return
-                if my_turn(store, job):
-                    parent = run_tmp_parent(job.get('supervisor_environment'))
-                    prepare_run_tmp_slots(parent)
-                    borrowed = borrowed_tmp_slots(store)
-                    available = False
-                    for slot in run_tmp_slots(parent):
-                        if slot in borrowed:
-                            continue
-                        try:
-                            _tmp_stat(slot)
-                            available = not os.listdir(slot)
-                        except (OSError, HarnessError):
-                            continue
-                        if available:
+                parent = run_tmp_parent(job.get('supervisor_environment'))
+                prepare_run_tmp_slots(parent)
+                free = free_run_slots(store, parent)
+                if free and my_turn(store, job, free):
+                    with store.transaction():
+                        # Recheck the turn under the write lock; claim_run_slot rechecks the slot.
+                        # Comparing the whole-ledger generation instead would starve waiters
+                        # while running jobs keep writing.
+                        job = store.get(job_id)
+                        if (job['latest_run_id'] == run_id and job['state'] == 'queued' and
+                                job.get('supervisor') == me and
+                                my_turn(store, job, free_run_slots(store, parent)) and
+                                claim_run_slot(store, job)):
+                            job.update(state='running', reason='실행 중')
+                            store.put(job)
                             break
-                    if available:
-                        with store.transaction():
-                            # Recheck the turn under the write lock; claim_run_slot rechecks the slot.
-                            # Comparing the whole-ledger generation instead would starve waiters
-                            # while running jobs keep writing.
-                            job = store.get(job_id)
-                            if (job['latest_run_id'] == run_id and job['state'] == 'queued' and
-                                    job.get('supervisor') == me and my_turn(store, job) and
-                                    claim_run_slot(store, job)):
-                                job.update(state='running', reason='실행 중')
-                                store.put(job)
-                                break
                 time.sleep(0.5)
         except (HarnessError, OSError) as exc:
             supervisor_failed(store, job, str(exc))
@@ -2586,7 +2633,9 @@ def guarded_popen(store, job, run, kind, command, timeout, **kwargs):
     proc._harness_guarded = True
     proc._harness_guard_result = spec.with_suffix('.result.json')
     try:
-        activate_resource(store,watcher,proc_identity(proc.pid))
+        identity = child_identity(proc)
+        if identity:
+            activate_resource(store,watcher,identity)
     except BaseException:
         _kill_group(proc)
         raise
@@ -2719,6 +2768,30 @@ def progress_job(store, job_id):
     return result
 
 
+def preview_content(store, job):
+    """Inspect the bundle now; summary inside a write transaction reuses this value."""
+    try:
+        value = content_gate.inspect(job, checked_bundle(job))
+    except (HarnessError, OSError, ValueError, KeyError, TypeError):
+        value = dict(ok=False, violations=[], unchecked=[], exemptions=[],
+                     config_hash=None, error='내용 검사 변경 묶음 확인 실패')
+    store.content_preview = (job['job_id'], job.get('change_hash'), job['bundle_path']), value
+    return value
+
+
+def content_check(store, job):
+    if not store.db.in_transaction:
+        return preview_content(store, job)
+    saved, value = store.content_preview
+    if saved != (job['job_id'], job.get('change_hash'), job['bundle_path']):
+        raise ContentPreviewPending(job)
+    return value
+
+
+def has_bundle(job):
+    return bool(job.get('bundle_path') and job.get('preservation', {}).get('ok'))
+
+
 def summary(store, job):
     run = store.run(job['latest_run_id'])
     value = {'job_id': job['job_id'], 'state': job['state'], 'reason': job.get('reason', ''),
@@ -2744,12 +2817,8 @@ def summary(store, job):
     if run.get('tmp_slot'):
         value['tmp_slot'] = Path(run['tmp_slot']['path']).name
     value['read_exclude'] = job.get('instruction', {}).get('read_exclude', [])
-    if job.get('bundle_path') and job.get('preservation', {}).get('ok'):
-        try:
-            value['content_check'] = content_gate.inspect(job, checked_bundle(job))
-        except (HarnessError, OSError, ValueError, KeyError, TypeError):
-            value['content_check'] = dict(ok=False, violations=[], unchecked=[], exemptions=[],
-                                          config_hash=None, error='내용 검사 변경 묶음 확인 실패')
+    if has_bundle(job):
+        value['content_check'] = content_check(store, job)
     if 'changed_paths' in run:
         value['changed_paths'] = run['changed_paths']
         value['excluded_secrets'] = []
@@ -2802,7 +2871,7 @@ def request_fingerprint(command, job_id, options):
     if command == 'close' and arguments.get('verification') is None:
         arguments.pop('verification', None)
     for key in ('instruction', 'input', 'verification'):
-        if arguments.get(key):
+        if arguments.get(key) and key + '_hash' not in arguments:
             try:
                 arguments[key + '_hash'] = digest(Path(arguments[key]).read_bytes())
             except OSError:
@@ -2833,7 +2902,12 @@ def rejection(store, job_id, error, *, steer=False):
 
 def accept_request(store, command, job_id, options, action, **kwargs):
     with migration.admission(store.root, command):
-        return _accept_request(store, command, job_id, options, action, **kwargs)
+        store.content_preview = (None, None)  # The local rules may have changed since an earlier request.
+        while True:
+            try:
+                return _accept_request(store, command, job_id, options, action, **kwargs)
+            except ContentPreviewPending as pending:
+                preview_content(store, pending.job)
 
 
 def _accept_request(store, command, job_id, options, action, *, request_id=None,
@@ -2862,6 +2936,8 @@ def _accept_request(store, command, job_id, options, action, *, request_id=None,
                 prepare(candidate)
             except (HarnessError, OSError, ValueError) as exc:
                 preparation_error = exc
+            if has_bundle(candidate):
+                preview_content(store, candidate)
     with store.transaction():
         try:
             if not context:
@@ -2955,8 +3031,8 @@ def _accept_request(store, command, job_id, options, action, *, request_id=None,
     return result, result.get('code', 0), token
 
 
-def enqueue(store, job, input_path, *, cli_version=None):
-    run = store.add_run(job, input_path, cli_version=cli_version)
+def enqueue(store, job, source, *, cli_version=None):
+    run = store.add_run(job, source, cli_version=cli_version)
     seq = store.db.execute('SELECT COALESCE(MAX(enqueue_seq),0)+1 FROM jobs').fetchone()[0]
     job.update(state='queued', reason='실행 자리 대기', enqueue_seq=seq, supervisor=None,
                cancel_reason=None, cancel_requested=None, reviewed_hash=None)
@@ -2966,7 +3042,6 @@ def enqueue(store, job, input_path, *, cli_version=None):
     if job.get('work_dir'):
         store.db.execute("UPDATE resources SET owner_run=?,state='retained_for_resume' WHERE job_id=? AND kind IN ('workspace','worktree')",
                          (run['run_id'], job['job_id']))
-    return summary(store, job)
 
 
 def start(store, path, *, request_id=None):
@@ -2980,10 +3055,13 @@ def start(store, path, *, request_id=None):
         if lc.storage_error(exc):
             raise
         raise HarnessError(str(exc), 2) from exc
+    content, unreadable = read_input(path)
     admitted = []
     def action():
         check_worker_home()
-        ins = instruction(path)
+        if unreadable:
+            raise HarnessError('지시서 읽기 실패: ' + str(unreadable), 2)
+        ins = instruction(content)
         timeout_value(ins['mode'], 'IDLE')
         timeout_value(ins['mode'], 'TOTAL')
         target = Path(ins['target_dir'])
@@ -3038,11 +3116,13 @@ def start(store, path, *, request_id=None):
             store.db.execute('UPDATE jobs SET fence=? WHERE job_id=?', (context['epoch'],job_id))
             job['fence'] = context['epoch']
         version = observe_cli_version(job)
-        result = start_cli_version(store, job, enqueue(store, job, path, cli_version=version), version)
+        enqueue(store, job, content, cli_version=version)
+        result = start_cli_version(store, job, summary(store, job), version)
         admitted.append(job)
         return result
     with file_lock(store.root / 'dispatch.lock'):
-        result, code, _ = accept_request(store, 'start', None, {'instruction': str(path)}, action, request_id=request_id)
+        options = {'instruction': str(path), 'instruction_hash': None if unreadable else digest(content)}
+        result, code, _ = accept_request(store, 'start', None, options, action, request_id=request_id)
         for job in admitted:
             publish_cli_version(store.root, result.get('cli_version', CLI_VERSION_FAILED))
             try:
@@ -3102,6 +3182,10 @@ def _wait_job(store, job_id, timeout=None, *, brief=False):
         if job['state'] in WAIT_RETURN:
             return (brief_wait(result, job, store) if brief else result), 0
         if job['state'] not in ('queued', 'running') or (not publishing and not same_process(job.get('supervisor'))):
+            # The supervisor may have saved its result and exited after the first read.
+            current = store.get(job_id)
+            if any(current.get(key) != job.get(key) for key in ('state', 'latest_run_id', 'supervisor')):
+                continue
             result['reason'] = '감독 프로세스 소실 또는 기록 불일치'
             result['reason_code'] = 'supervisor_lost'
             result['next'] = next_job_commands(job['state'], job, store, result['reason_code'])
@@ -3203,6 +3287,7 @@ def next_job_commands(state, job=None, store=None, reason_code=None):
 
 
 def resume_job(store, job_id, input_path, **request):
+    content, unreadable = read_input(input_path)
     admitted = []
     def action():
         check_worker_home()
@@ -3221,6 +3306,8 @@ def resume_job(store, job_id, input_path, **request):
             value.update(rejected=True, code=2, job_reason=job['reason'], reason_code='resume_checkpoint_missing',
                          next=next_job_commands(job['state'], job, store))
             return value
+        if has_bundle(job):
+            content_check(store, job)  # A missing preview restarts admission; do it before the folder snapshot.
         current = read_json(job['instruction_path'])
         current_hash = (resume_instruction_hash(current) if 'resume_instruction_hash' in job else digest(canonical(current)))
         if current_hash != job.get('resume_instruction_hash', job['instruction_hash']):
@@ -3234,17 +3321,21 @@ def resume_job(store, job_id, input_path, **request):
             raise HarnessError('재개 작업 폴더가 보존 시점과 다름', 4, job_id,
                                reason_code='resume_checkpoint_changed')
         try:
-            Path(input_path).read_text(encoding='utf-8')
+            if unreadable:
+                raise unreadable
+            content.decode('utf-8')
         except (OSError, UnicodeError):
             raise HarnessError('--input에는 읽을 수 있는 답변 파일 경로가 필요합니다.', 2, job_id,
                                reason_code='resume_input_invalid') from None
         prepare_write_parents(Path(job['work_dir']), job['instruction'])
         job.update(policy_hash=policy, temporary_layout=True)
-        result = enqueue(store, job, input_path)
+        enqueue(store, job, content)
+        result = summary(store, job)
         admitted.append(job)
         return result
     with file_lock(store.root / 'dispatch.lock'):
-        result, code, _ = accept_request(store, 'resume', job_id, {'input': str(input_path)}, action, **request)
+        options = {'input': str(input_path), 'input_hash': None if unreadable else digest(content)}
+        result, code, _ = accept_request(store, 'resume', job_id, options, action, **request)
         for job in admitted:
             try:
                 spawn_supervisor(store, job)
@@ -3255,17 +3346,28 @@ def resume_job(store, job_id, input_path, **request):
 
 
 def dispose_job(store, command, job_id, options, **request):
-    prepare = None
+    legacy = None
     if command in ('cancel', 'close'):
         legacy = store.db.execute("SELECT json_extract(data,'$.legacy_bundle') FROM jobs WHERE job_id=?",
                                   (job_id,)).fetchone()
-        if legacy and legacy[0]:
-            prepare = lambda job: migration.acknowledge(job, options)
+    acknowledged = bool(legacy and legacy[0])
+    accepting = command == 'close' and options['outcome'] == 'accepted'
+
+    def prepare(job):
+        if acknowledged:
+            migration.acknowledge(job, options)
+        if accepting and 'accepted' in close_outcomes(job) and checked_bundle(job)['entries']:
+            raise HarnessError('변경 묶음이 있는 결과는 apply 필요', 2, job_id)
+        if command == 'result':
+            state = job['state']
+            if (state not in {'review_ready', 'awaiting_continue'} and not (state == 'apply_interrupted' and job.get('legacy_suspect'))) or options['reviewed'] != job.get('change_hash'):
+                raise HarnessError('검토 지문/상태 불일치', 4, job_id)
+            checked_bundle(job)
 
     def action():
         job = store.get(job_id)
         state = job['state']
-        if command in ('cancel', 'close') and job.get('legacy_bundle') and prepare is None:
+        if command in ('cancel', 'close') and job.get('legacy_bundle') and not acknowledged:
             raise HarnessError('이행 뒤 작업이 바뀜: 최신 revision으로 다시 요청', 4, job_id)
         if command == 'cancel':
             if state == 'cancelled' and cancellation(job)[0]:
@@ -3283,8 +3385,6 @@ def dispose_job(store, command, job_id, options, **request):
             if outcome not in close_outcomes(job):
                 raise HarnessError(f'닫을 수 없는 상태({state})입니다. {next_job_commands(state, job, store)}.',
                                    2, job_id, reason_code='close_outcome_unavailable')
-            if outcome == 'accepted' and checked_bundle(job)['entries']:
-                raise HarnessError('변경 묶음이 있는 결과는 apply 필요', 2, job_id)
             if outcome == 'superseded':
                 successor_id = options.get('successor')
                 try:
@@ -3309,16 +3409,16 @@ def dispose_job(store, command, job_id, options, **request):
             job['responsible'] = {'kind': 'session', 'id': store.caller['session_id'], 'epoch': job['responsible']['epoch'] + 1,
                                   'since': time.time(), 'reason': 'take'}
         elif command == 'result':
-            if (state not in {'review_ready', 'awaiting_continue'} and not (state == 'apply_interrupted' and job.get('legacy_suspect'))) or options['reviewed'] != job.get('change_hash'):
-                raise HarnessError('검토 지문/상태 불일치', 4, job_id)
-            checked_bundle(job)
             job['reviewed_hash'] = options['reviewed']
         store.put(job)
         if job['state'] in TERMINAL:
             store.db.execute("UPDATE resources SET state='live',next_action='cleanup' WHERE job_id=? AND kind IN ('workspace','worktree')",
                              (job_id,))
         return summary(store, job)
-    result, code, _ = accept_request(store, command, job_id, options, action, prepare=prepare, **request)
+    # Preparation also rejects a revision that moves before admission, so only use it where it reads the bundle.
+    result, code, _ = accept_request(store, command, job_id, options, action,
+                                     prepare=prepare if acknowledged or accepting or command == 'result' else None,
+                                     **request)
     return result, code
 
 
@@ -3327,7 +3427,7 @@ def cancel_job(store, job_id, reason, **request):
 
 
 def checked_bundle(job):
-    if not job.get('bundle_path') or not job.get('preservation', {}).get('ok'):
+    if not has_bundle(job):
         raise HarnessError('변경 묶음 없음', 4, job['job_id'])
     try:
         bundle = read_json(job['bundle_path'])
@@ -3464,7 +3564,7 @@ def verify_evidence(store, job, path, *, bind_artifacts=False):
         check = required.get(item.get('id'))
         if (check and item.get('command') == check['command'] and item.get('exit_code') == 0
                 and item.get('passed') is True
-                and (not bind_artifacts or (item['actor'] == check['actor'] and not item.get('error')))):
+                and not item.get('error') and (not bind_artifacts or item['actor'] == check['actor'])):
             passed.add(item['id'])
     if set(required) - passed:
         raise HarnessError('필수 검증 미충족: ' + ','.join(sorted(set(required) - passed)), 4, job['job_id'])
@@ -3595,6 +3695,9 @@ def execute_apply(store, job_id, token, options, verification, request, recovery
 
 
 def complete_apply(store, job_id, token, fields, code, extra=None):
+    current = store.get(job_id)
+    if has_bundle(current):
+        preview_content(store, current)
     with store.transaction():
         owned = store.db.execute('SELECT 1 FROM ops WHERE job_id=? AND op_id=?', (job_id, token['op_id'])).fetchone()
         attempt = store.db.execute('SELECT 1 FROM apply_attempts WHERE attempt_id=? AND op_id=?',

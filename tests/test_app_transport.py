@@ -82,8 +82,8 @@ class AppTransportTests(unittest.TestCase):
     def activate(self):
         self.store.patch_run(self.run_id, thread_id='fake-thread', active_turn='fake-turn')
 
-    def execute(self, scenario, on_active=None, *, expiry=None, launches=2):
-        launch = mock.Mock(side_effect=subprocess.Popen)
+    def execute(self, scenario, on_active=None, *, expiry=None, launches=2, popen=subprocess.Popen):
+        launch = mock.Mock(side_effect=popen)
         clock = [0]
         self.store.patch(self.job_id, codex_command=[sys.executable, str(h.ROOT / 'tests/fake_app_server.py'), scenario])
         send_pending = app.Session.send_pending
@@ -126,6 +126,15 @@ class AppTransportTests(unittest.TestCase):
             self.assertEqual(call.kwargs['env']['CODEX_HOME'], str(self.worker_home))
             self.assertEqual(call.kwargs['cwd'], str(self.work))
         return self.store.get(self.job_id)
+
+    def test_server_that_exits_before_identification_keeps_its_own_failure(self):
+        def finished(cmd, **kwargs):
+            proc = subprocess.Popen(cmd, **kwargs)
+            if '--listen' in cmd:
+                proc.wait(timeout=10)
+            return proc
+        job = self.execute('startup-error', popen=finished)
+        self.assertEqual((job['state'], job['reason']), ('failed', app.START_FAILED))
 
     def test_complete_report_and_manifest(self):
         self.worker_home.joinpath('config.toml').write_text('approval_policy = "never"\n')
