@@ -1,6 +1,6 @@
 # codex-harness 문서
 
-기본값·SQL·JSON 형식의 정본은 코드다. 문서와 코드가 다르면 코드가 맞고 문서를 고친다.
+기본값·SQL·JSON 형식의 정본은 코드입니다. 문서와 코드가 다르면 코드가 맞고 문서를 고칩니다.
 
 | 문서 | 내용 |
 | --- | --- |
@@ -17,6 +17,6 @@
 
 ## 읽는 순서
 
-- **처음 쓴다**: [README](../README.md) → [지시서와 보고](api/instruction-report.md) → [명령](api/cli.md)
-- **막힌 작업을 푼다**: [작업 상태](erd/state.md) → [책임과 정리](policy/responsibility.md) → [검토와 적용](policy/apply.md)
-- **코드를 고친다**: [구성](sa/overview.md) → [실행 흐름](sa/run-flow.md) → [작업 저장소](erd/store.md)
+- **처음 씁니다**: [README](../README.md) → [지시서와 보고](api/instruction-report.md) → [명령](api/cli.md)
+- **막힌 작업을 풉니다**: [작업 상태](erd/state.md) → [책임과 정리](policy/responsibility.md) → [검토와 적용](policy/apply.md)
+- **코드를 고칩니다**: [구성](sa/overview.md) → [실행 흐름](sa/run-flow.md) → [작업 저장소](erd/store.md)

@@ -75,7 +75,6 @@ python3 harness.py apply JOB_ID --reviewed-hash SHA --request-id APPLY_ID --expe
 ### 구성
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 flowchart LR
     H["Claude Code 세션"] -->|명령| CLI["harness.py"]
     CLI <--> DB[("상태 폴더")]
@@ -95,7 +94,6 @@ flowchart LR
 ### 작업 하나의 순서
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 sequenceDiagram
     autonumber
     participant H as Claude Code 세션
@@ -128,7 +126,6 @@ sequenceDiagram
 ### 작업 상태
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 stateDiagram-v2
     [*] --> queued
     queued --> running
@@ -181,3 +178,11 @@ python3 -m unittest discover -s tests -v
 | 명령, 지시서, 설정은 어떻게 쓰나 | [명령](docs/api/cli.md), [지시서와 보고](docs/api/instruction-report.md), [설정과 도구](docs/api/settings.md) |
 
 옮겨 온 외부 저작물의 허가 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있습니다.
+
+## 만든 방법
+
+방향과 결정은 제가 맡고, 구현과 검토에는 Claude Code와 Codex를 썼습니다.
+
+## 라이선스
+
+[MIT](LICENSE)입니다. 외부에서 옮겨 온 부분은 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 적힌 허가를 따릅니다.
