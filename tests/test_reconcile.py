@@ -795,19 +795,22 @@ class ReconcileTests(unittest.TestCase):
             self.assertIn('다른 호스트', res['details']['foreign_host_cleanup']['reason'])
         self.assertEqual(status_line.collect()['cleanup_failed'], 0)
 
-    def test_same_boot_host_rename_does_not_retire_resources(self):
-        job = self.job()
+    def test_same_boot_host_rename_uses_normal_collection(self):
         ident = dict(host='before-rename', boot='same-boot', coalition=42, label='label')
-        rid = h.plan_resource(self.store, job, job['latest_run_id'], 'coalition', ident)
-        h.activate_resource(self.store, rid, ident)
-        with mock.patch.object(h.coalition, 'host', return_value='after-rename'), \
-                mock.patch.object(h.lc, 'boot_id', return_value='same-boot'), \
-                mock.patch.object(h.coalition, 'pids') as pids, mock.patch.object(os, 'kill') as kill:
-            with self.assertRaisesRegex(OSError, 'foreign-host coalition'):
-                h.reconcile_resource(self.store, rid, time.monotonic()+4)
-        pids.assert_not_called()
-        kill.assert_not_called()
-        self.assertEqual(h._reconciler.resource(self.store, rid)['state'], 'live')
+        for name, members, expected in (('empty', [], ('released', None)), ('occupied', [123], ('live', 'kill'))):
+            with self.subTest(name=name):
+                job = self.job(name)
+                rid = h.plan_resource(self.store, job, job['latest_run_id'], 'coalition', ident)
+                h.activate_resource(self.store, rid, ident)
+                with mock.patch.object(h.coalition, 'host', return_value='after-rename'), \
+                        mock.patch.object(h.lc, 'boot_id', return_value='same-boot'), \
+                        mock.patch.object(h.coalition, 'pids', return_value=members), \
+                        mock.patch.object(h.coalition, 'coalition_id', return_value=42), \
+                        mock.patch.object(os, 'kill') as kill:
+                    h.reconcile_resource(self.store, rid, time.monotonic()+4)
+                self.assertEqual(kill.call_args_list, [mock.call(pid, signal.SIGTERM) for pid in members])
+                res = h._reconciler.resource(self.store, rid)
+                self.assertEqual((res['state'], res['next_action']), expected)
 
     def test_stage_four_retires_errors_across_many_runs(self):
         error = 'foreign-host coalition'

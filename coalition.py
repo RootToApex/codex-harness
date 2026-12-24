@@ -38,9 +38,11 @@ def identity(pid, label):
 
 
 def current(record):
-    if record['host'] != host():
+    # A boot session identifies the machine even after its hostname changes.
+    same_boot = record['boot'] == lc.boot_id()
+    if not same_boot and record['host'] != host():
         raise OSError('foreign-host coalition')
-    return record['boot'] == lc.boot_id()
+    return same_boot
 
 
 def foreign(record):

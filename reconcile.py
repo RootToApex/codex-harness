@@ -1,7 +1,9 @@
 """Bounded, restartable reconciliation. Called only by harness.reconcile."""
 import contextlib
 import ctypes
+import errno
 import faulthandler
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -667,16 +669,22 @@ def release_run_slot(store, res):
     resource_state(store, res['id'], 'released')
 
 
-def old_orphan_tree(path, cutoff, deadline):
+def old_orphan_tree(path, cutoff, deadline, interrupted=None):
     """Inspect ages through directory descriptors without following child links."""
+    def recent(info):
+        if info.st_mtime <= cutoff:
+            return False
+        # A killed collector's own unlinks touch only directories, within its hard timeout.
+        return not (interrupted is not None and stat.S_ISDIR(info.st_mode) and info.st_birthtime <= cutoff and
+                    interrupted <= info.st_mtime <= interrupted + RECONCILE_HARD_TIMEOUT)
     def old(fd):
         retention.check_deadline(deadline)
-        if os.fstat(fd).st_mtime > cutoff:
+        if recent(os.fstat(fd)):
             return False
         for name in os.listdir(fd):
             retention.check_deadline(deadline)
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if info.st_mtime > cutoff or stat.S_ISLNK(info.st_mode):
+            if recent(info) or stat.S_ISLNK(info.st_mode):
                 return False
             if stat.S_ISDIR(info.st_mode):
                 child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -693,6 +701,82 @@ def old_orphan_tree(path, cutoff, deadline):
         os.close(fd)
 
 
+RECONCILE_LEASE = 'reconcile-'
+LEASE_MAX_BYTES = 4096
+
+
+def dead_lease(content, info):
+    """Whether the collector that wrote this lease is certainly gone."""
+    if not content.startswith(RECONCILE_LEASE):
+        return False
+    owner = content[len(RECONCILE_LEASE):]
+    if re.fullmatch('[0-9a-f]{32}', owner):
+        return info.st_mtime < time.time() - 86400  # Old leases name no process.
+    try:
+        identity = json.loads(owner)
+        boot = identity.pop('boot')
+    except (ValueError, RecursionError, AttributeError, KeyError, TypeError):
+        return False
+    if (not isinstance(boot, str) or not boot or set(identity) != {'pid', 'pgid', 'birth'} or
+            type(identity['pid']) is not int or identity['pid'] <= 0):
+        return False
+    return boot != h.lc.boot_id() or not h.same_process(identity)
+
+
+def reclaim_dead_lease(slot, observed):
+    """Remove a killed collector's lease and return its time; None preserves the slot."""
+    fd = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not os.path.samestat(os.fstat(fd), observed):
+            raise OSError('임시 슬롯 교체')
+        try:
+            # Only holders of this lock remove a lease they did not create.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            marker = os.open(h.RUN_SLOT_LEASE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except OSError:
+            return None
+        with os.fdopen(marker, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size > LEASE_MAX_BYTES):
+                return None
+            content = stream.read(LEASE_MAX_BYTES).decode(errors='replace')
+        if not dead_lease(content, info):
+            return None
+        if not os.path.samestat(os.stat(h.RUN_SLOT_LEASE, dir_fd=fd, follow_symlinks=False), info):
+            return None
+        os.unlink(h.RUN_SLOT_LEASE, dir_fd=fd)
+        return info.st_mtime
+    finally:
+        os.close(fd)
+
+
+def publish_lease(store, slot, fd):
+    """Put a complete lease in the slot in one step; None means another lease won.
+
+    The caller's store transaction serializes use of the per-store draft.
+    """
+    draft = slot.parent / (h.RUN_SLOT_LEASE + '-' + h.digest(os.fsencode(store.root))[:16])
+    with contextlib.suppress(FileNotFoundError):
+        draft.unlink()  # A killed collector may have left it; it never blocks a slot.
+    owner = dict(h.proc_identity(os.getpid()), boot=h.lc.boot_id())
+    marker = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(marker, 'wb') as stream:
+        info = os.fstat(stream.fileno())
+        stream.write((RECONCILE_LEASE + json.dumps(owner)).encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+    # link+unlink would leave a two-link lease if interrupted; plain rename could replace a live one.
+    lib = ctypes.CDLL(None, use_errno=True)
+    if lib.renameatx_np(fd, os.fsencode(draft), fd, os.fsencode(h.RUN_SLOT_LEASE), 4):  # RENAME_EXCL
+        number = ctypes.get_errno()
+        draft.unlink()
+        if number == errno.EEXIST:
+            return None
+        raise OSError(number, os.strerror(number), str(slot))
+    return info
+
+
 def reconcile_orphan_slot(store, slot, deadline):
     """Fence an unrecorded slot before deleting old contents; uncertainty preserves it."""
     try:
@@ -703,7 +787,13 @@ def reconcile_orphan_slot(store, slot, deadline):
         names = os.listdir(slot)
     except FileNotFoundError:
         return
-    if not names or h.RUN_SLOT_LEASE in names:
+    interrupted = None
+    if h.RUN_SLOT_LEASE in names:
+        interrupted = reclaim_dead_lease(slot, observed)
+        if interrupted is None:
+            return
+        names.remove(h.RUN_SLOT_LEASE)
+    if not names:
         return
     if any(not h.SHORT_RUN_TMP_NAME.fullmatch(name) for name in names):
         return
@@ -712,7 +802,7 @@ def reconcile_orphan_slot(store, slot, deadline):
     for name in names:
         path = slot / name
         info = h._tmp_stat(path)
-        if not old_orphan_tree(path, cutoff, deadline):
+        if not old_orphan_tree(path, cutoff, deadline, interrupted):
             return
         candidates.append((path, info))
     generation = store.db.execute('SELECT generation FROM meta WHERE id=1').fetchone()[0]
@@ -734,7 +824,8 @@ def reconcile_orphan_slot(store, slot, deadline):
                 values.extend(value)
             elif isinstance(value, str) and value.startswith('/'):
                 path = Path(os.path.normpath(value))
-                if path == slot or slot in path.parents or path in slot.parents:
+                # Every slot loan names the shared pool folder; that is not a use of this slot.
+                if path != slot.parent and (path == slot or slot in path.parents or path in slot.parents):
                     return
     for path, _ in candidates:
         result = h.subprocess.run(['/usr/sbin/lsof', '-nP', '-F', 'p', '+D', str(path)],
@@ -750,21 +841,16 @@ def reconcile_orphan_slot(store, slot, deadline):
         with store.transaction():
             if store.db.execute('SELECT generation FROM meta WHERE id=1').fetchone()[0] != generation:
                 return
-            try:
-                marker = os.open(h.RUN_SLOT_LEASE, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                                 0o600, dir_fd=fd)
-            except FileExistsError:
+            lease = publish_lease(store, slot, fd)
+            if lease is None:
                 return
-            with os.fdopen(marker, 'wb') as stream:
-                lease = os.fstat(stream.fileno())
-                stream.write(('reconcile-' + uuid.uuid4().hex).encode())
         for path, info in candidates:
             retention.check_deadline(deadline)
             if not os.path.samestat(slot.lstat(), observed):
                 raise OSError('임시 슬롯 교체')
             if store.db.execute('SELECT generation FROM meta WHERE id=1').fetchone()[0] != generation:
                 return
-            if not old_orphan_tree(path, cutoff, deadline):
+            if not old_orphan_tree(path, cutoff, deadline, interrupted):
                 return
             remove_tree_incremental(path, deadline, expected=info)
     finally:
